@@ -203,6 +203,39 @@ test("handleZipRequest creates zip and reveals it in Finder", async () => {
   assert.deepEqual(revealedArgs, { target: "/Users/demo/report.md.zip", reveal: true });
 });
 
+test("handleZipRequest never overwrites an existing zip next to the source", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, readFileSync: readFs, rmSync, existsSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const dir = mkdtempSync(join(tmpdir(), "dfr-zip-"));
+  try {
+    const src = join(dir, "报告");
+    mkdirSync(src);
+    writeFileSync(join(src, "a.txt"), "hi");
+    writeFileSync(`${src}.zip`, "OLD-IMPORTANT");
+    writeFileSync(`${src} 2.zip`, "OLD-2");
+    const res = { status: 0, body: "", writeHead(c) { this.status = c; }, end(b) { this.body = String(b || ""); } };
+    await handleZipRequest(
+      { method: "POST", url: `/plugins/finder-reveal/zip?path=${encodeURIComponent(src)}`, headers: {} },
+      res,
+      { runOpener: async () => ({ ok: true }) },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(JSON.parse(res.body).zipPath, `${src} 3.zip`);
+    assert.equal(readFs(`${src}.zip`, "utf8"), "OLD-IMPORTANT");
+    assert.equal(readFs(`${src} 2.zip`, "utf8"), "OLD-2");
+    assert.ok(existsSync(`${src} 3.zip`));
+    if (process.platform === "darwin") {
+      const listing = execFileSync("unzip", ["-Z1", `${src} 3.zip`], { encoding: "utf8" });
+      assert.doesNotMatch(listing, /__MACOSX/);
+      assert.match(listing, /a\.txt/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("cleanGeneratedTitle and fallbackSummarizeTitle distill core topic without filler", () => {
   assert.equal(cleanGeneratedTitle("标题：「DSH 表格零横滑改造」。"), "DSH 表格零横滑改造");
   assert.equal(
@@ -1060,6 +1093,34 @@ test("createAutoCompactController prevents repeated /acompact loops until occupa
     false,
   );
   assert.equal(ctrl.isLocked("s3"), true);
+});
+
+test("auto-compact never fires while the composer holds an unsent draft", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { runInNewContext } = await import("node:vm");
+  const src = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  let modMap = null;
+  runInNewContext(src, {
+    window: { __ModuleLoader__: { load: (m) => { modMap = m; } } },
+    setTimeout,
+    clearTimeout,
+  });
+  const mod = modMap.factory(() => null);
+
+  assert.equal(mod.composerHasDraft(null), false);
+  assert.equal(mod.composerHasDraft({ value: "" }), false);
+  assert.equal(mod.composerHasDraft({ value: "  \n" }), false);
+  assert.equal(mod.composerHasDraft({ value: "写到一半的话" }), true);
+  assert.equal(mod.composerHasDraft({ innerText: "\u200b" }), false);
+  assert.equal(mod.composerHasDraft({ innerText: "富文本草稿" }), true);
+
+  const ctrl = mod.createAutoCompactController({ sweetSpot: 65, resetPct: 60, cooldownMs: 90_000 });
+  const base = { sessionId: "s1", pct: 70, autoEnabled: true, backendManaged: false, busy: false };
+  // 有草稿时不触发，也不锁会话
+  assert.equal(ctrl.evaluate({ ...base, hasDraft: true, now: 100_000 }), false);
+  assert.equal(ctrl.isLocked("s1"), false);
+  // 草稿发出/清空后恢复正常触发
+  assert.equal(ctrl.evaluate({ ...base, hasDraft: false, now: 102_500 }), true);
 });
 
 test("computeWorkspacePinOperation and reconcileMoves keep pinned workspaces on top accurately", () => {

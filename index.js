@@ -633,7 +633,7 @@ function defaultRunZip(sourcePath, zipPath) {
       return;
     }
     if (process.platform === "darwin") {
-      execFile("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", "--", sourcePath, zipPath], { timeout: 60_000 }, (err) => {
+      execFile("ditto", ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--keepParent", "--", sourcePath, zipPath], { timeout: 60_000 }, (err) => {
         if (err) resolvePromise({ ok: false, error: err.message || "压缩失败" });
         else resolvePromise({ ok: true });
       });
@@ -646,10 +646,29 @@ function defaultRunZip(sourcePath, zipPath) {
   });
 }
 
+// 旁边已有同名压缩包时不覆盖，依次改用「名字 2.zip」「名字 3.zip」…
+export function pickFreeZipPath(sourcePath, targetExists = existsSync, maxTries = 999) {
+  const first = `${sourcePath}.zip`;
+  if (!targetExists(first)) return first;
+  for (let n = 2; n <= maxTries; n += 1) {
+    const candidate = `${sourcePath} ${n}.zip`;
+    if (!targetExists(candidate)) return candidate;
+  }
+  return null;
+}
+
 export async function handleZipRequest(
   req,
   res,
-  { exists = existsSync, stat = statSync, lstat = null, realpath = null, runZip = defaultRunZip, runOpener = defaultRunOpener } = {},
+  {
+    exists = existsSync,
+    stat = statSync,
+    lstat = null,
+    realpath = null,
+    runZip = defaultRunZip,
+    runOpener = defaultRunOpener,
+    targetExists = existsSync,
+  } = {},
 ) {
   const json = (status, body) => {
     res.writeHead(status, {
@@ -673,7 +692,8 @@ export async function handleZipRequest(
   if (!exists(sourcePath)) return json(404, { ok: false, error: "文件不存在" });
   const { realPath } = tryResolveRealpath(sourcePath, { exists, stat, lstat, realpath });
   if (isBlockedSensitivePath(realPath)) return json(403, { ok: false, error: "拒绝通过符号链接打包敏感路径" });
-  const zipPath = `${sourcePath}.zip`;
+  const zipPath = pickFreeZipPath(sourcePath, targetExists);
+  if (!zipPath) return json(409, { ok: false, error: "同名压缩包过多，请先清理旁边的旧压缩包" });
   const zipped = await runZip(sourcePath, zipPath);
   if (!zipped.ok) return json(500, { ok: false, error: zipped.error });
   await runOpener(zipPath, true);

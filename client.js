@@ -1191,6 +1191,13 @@ table[data-dfr-table="1"] code {
       return null;
     }
 
+    // 输入框里是否有用户尚未发送的草稿（压缩指令会整段替换输入框，有草稿时不能自动发）
+    function composerHasDraft(inputEl) {
+      if (!inputEl) return false;
+      const raw = typeof inputEl.value === "string" ? inputEl.value : inputEl.innerText ?? inputEl.textContent;
+      return String(raw ?? "").replace(/\u200b/g, "").trim().length > 0;
+    }
+
     function triggerComposerSubmit(inputEl) {
       const scope =
         inputEl.closest('form, [data-composer], [class*="composer"], [class*="Composer"]') ??
@@ -1350,7 +1357,7 @@ table[data-dfr-table="1"] code {
         isLocked(sessionId) {
           return lockedSessions.has(normalizeSid(sessionId));
         },
-        evaluate({ sessionId, pct, autoEnabled, backendManaged, busy, tailAlreadyCompacted = false, now = Date.now() }) {
+        evaluate({ sessionId, pct, autoEnabled, backendManaged, busy, hasDraft = false, tailAlreadyCompacted = false, now = Date.now() }) {
           const key = normalizeSid(sessionId);
           if (pct === null || pct === undefined || !Number.isFinite(pct)) return false;
           if (pct <= resetPct) {
@@ -1361,7 +1368,7 @@ table[data-dfr-table="1"] code {
             lockedSessions.add(key);
             return false;
           }
-          if (backendManaged || !autoEnabled || busy) return false;
+          if (backendManaged || !autoEnabled || busy || hasDraft) return false;
           if (pct < sweetSpot) return false;
           if (lockedSessions.has(key)) return false;
           if (lastTriggerAt > 0 && now - lastTriggerAt <= cooldownMs) return false;
@@ -2210,6 +2217,7 @@ table[data-dfr-table="1"] code {
               autoEnabled: autoRef.current,
               backendManaged: isBackendManaged,
               busy: isConversationBusy(),
+              hasDraft: composerHasDraft(findComposerInput()),
               tailAlreadyCompacted: nextPct !== null && nextPct >= AUTO_COMPACT_SWEET_SPOT
                 ? isConversationTailAlreadyCompacted(document)
                 : false,
@@ -2230,6 +2238,10 @@ table[data-dfr-table="1"] code {
         const onCompactClick = () => {
           if (isConversationBusy()) {
             showToast("当前正在回复中，稍等片刻再压缩");
+            return;
+          }
+          if (composerHasDraft(findComposerInput())) {
+            showToast("输入框里有未发送的内容，请先发送或清空再压缩");
             return;
           }
           const curSid = detectCurrentPageSessionId() || latestDockSessionId || "__default__";
@@ -5269,6 +5281,7 @@ table[data-dfr-table="1"] code {
     exports.reviveComposerBarSlot = reviveComposerBarSlot;
     exports.readContextPercent = readContextPercent;
     exports.createAutoCompactController = createAutoCompactController;
+    exports.composerHasDraft = composerHasDraft;
     exports.installWorkspacePinController = installWorkspacePinController;
     exports.installSessionAutoPinBadgeController = installSessionAutoPinBadgeController;
     exports.hideDshBriefBlocks = hideDshBriefBlocks;
