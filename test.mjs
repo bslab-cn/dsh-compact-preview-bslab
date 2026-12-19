@@ -293,26 +293,33 @@ test("extractSessionDialogSnippet parses DSH 0.2 snapshotEvents() and filters sy
   assert.equal(snippet.assistantText, "你好，有什么可以帮到你？");
 });
 
-test("forwardCompactCommand bridges /compact to /acompact or /acp", async () => {
+test("forwardCompactCommand bridges /compact to /acompact through DSH find(agent, name)", async () => {
   let calledWith = null;
+  let lookedUpAgent = null;
+  const agent = { session: "s1" };
   const mockSvc = {
-    get(name) {
-      if (name === "acompact") {
-        return {
-          name: "acompact",
-          handler: async (inv) => {
-            calledWith = inv;
-            return { kind: "success", text: "compacted via acompact" };
-          },
-        };
-      }
-      return null;
+    // Real DSH list() carries descriptors without handlers; it must not be relied on.
+    list: () => [{ name: "acompact", description: "agy" }],
+    find(a, name) {
+      lookedUpAgent = a;
+      if (name !== "acompact") return undefined;
+      return {
+        name: "acompact",
+        handler: async (inv) => {
+          calledWith = inv;
+          return { kind: "success", text: "compacted via acompact" };
+        },
+      };
     },
   };
-  const res = await forwardCompactCommand(mockSvc, { rawInput: "保留配置", sessionId: "s1" });
+  const res = await forwardCompactCommand(mockSvc, Object.freeze({ agent, rawInput: " 保留配置 " }));
   assert.equal(res.kind, "success");
-  assert.equal(calledWith.name, "acompact");
+  assert.equal(lookedUpAgent, agent);
+  assert.equal(calledWith.agent, agent);
   assert.equal(calledWith.rawInput, "保留配置");
+
+  const none = await forwardCompactCommand({ list: () => [{ name: "acompact" }], find: () => undefined }, { agent });
+  assert.equal(none.kind, "error");
 });
 
 test("buildLiveSessionSnapshot folds DSH events into live timeline, todos, goal, and file stats", () => {

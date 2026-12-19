@@ -1334,7 +1334,7 @@ table[data-dfr-table="1"] code {
     }
 
     /**
-     * Per-session auto-compact gate: prevents repeating `/acompact` in a loop while
+     * Per-session auto-compact gate: prevents repeating `/compact` in a loop while
      * DSH's ContextMeter still displays the pre-compaction percentage before the next turn.
      */
     function createAutoCompactController(options = {}) {
@@ -1390,10 +1390,11 @@ table[data-dfr-table="1"] code {
           tailText.lastIndexOf("Session Compacted"),
           tailText.lastIndexOf("上下文已压缩"),
           tailText.lastIndexOf("</compacted-summary>"),
+          tailText.lastIndexOf("history items (~"),
         );
         if (lastCompactIdx < 0) return false;
         const afterTail = tailText.slice(lastCompactIdx);
-        return afterTail.length <= 1800 && (afterTail.includes("</compacted-summary>") || afterTail.includes("clean context"));
+        return afterTail.length <= 1800 && (afterTail.includes("</compacted-summary>") || afterTail.includes("clean context") || afterTail.includes("history items (~"));
       } catch {
         return false;
       }
@@ -2223,8 +2224,8 @@ table[data-dfr-table="1"] code {
                 : false,
             });
             if (shouldFire) {
-              if (sendToComposer("/acompact", { autoSubmit: true })) {
-                showToast(`上下文已达 ${nextPct}%（甜点区阈值 ${AUTO_COMPACT_SWEET_SPOT}%），已自动触发 /acompact 压缩`);
+              if (sendToComposer("/compact", { autoSubmit: true })) {
+                showToast(`上下文已达 ${nextPct}%（甜点区阈值 ${AUTO_COMPACT_SWEET_SPOT}%），已自动触发 /compact 压缩`);
               } else {
                 autoCtrlRef.current.unlock(curSid);
               }
@@ -2245,9 +2246,9 @@ table[data-dfr-table="1"] code {
             return;
           }
           const curSid = detectCurrentPageSessionId() || latestDockSessionId || "__default__";
-          if (sendToComposer("/acompact", { autoSubmit: true })) {
+          if (sendToComposer("/compact", { autoSubmit: true })) {
             autoCtrlRef.current?.markCompacted(curSid);
-            showToast("已发送 /acompact 压缩上下文");
+            showToast("已发送 /compact 压缩上下文");
           }
         };
 
@@ -2306,7 +2307,7 @@ table[data-dfr-table="1"] code {
                 key: "compact",
                 type: "button",
                 className: compactClass,
-                title: "一键发送 /acompact 压缩上下文",
+                title: "一键发送 /compact 压缩上下文",
                 onClick: onCompactClick,
               },
               compactLabel,
@@ -2320,7 +2321,7 @@ table[data-dfr-table="1"] code {
                   className: backendManaged ? "dfr-pill" : autoCompact ? "dfr-pill dfr-pill--on" : "dfr-pill",
                   title: backendManaged
                     ? "已由 dsh-agy-link 底层 AGY_CLI_AUTO_COMPACT_OVERRIDE 单一托管，前端自动退让防失步"
-                    : `上下文 ≥${AUTO_COMPACT_SWEET_SPOT}%（黄金甜点区）且空闲时自动发送 /acompact`,
+                    : `上下文 ≥${AUTO_COMPACT_SWEET_SPOT}%（黄金甜点区）且空闲时自动发送 /compact`,
                   onClick: onToggleAuto,
                 },
                 backendManaged ? "自动压缩:底层托管" : autoCompact ? "自动压缩:开" : "自动压缩:关",

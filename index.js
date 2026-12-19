@@ -2986,51 +2986,18 @@ function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspa
 }
 
 export async function forwardCompactCommand(commandsSvc, invocation) {
-  const rawInput = String(invocation?.rawInput ?? invocation?.input ?? "").trim();
-  const candidates = ["acompact", "acp"];
-
-  const findCommand = (cmdName) => {
+  const rawInput = String(invocation?.rawInput ?? "").trim();
+  // DSH's list() only returns descriptors; find(agent, name) is the one call
+  // that yields a runnable definition, scoped to the invoking agent.
+  for (const targetName of ["acompact", "acp"]) {
+    let def;
     try {
-      const direct = commandsSvc?.get?.(cmdName);
-      if (direct && typeof direct.handler === "function") return direct;
+      def = commandsSvc?.find?.(invocation?.agent, targetName);
     } catch {}
-    try {
-      const list = typeof commandsSvc?.list === "function" ? commandsSvc.list() : [];
-      if (Array.isArray(list)) {
-        const hit = list.find((c) => c && c.name === cmdName && typeof c.handler === "function");
-        if (hit) return hit;
-      }
-    } catch {}
-    return null;
-  };
-
-  for (const targetName of candidates) {
-    const cmd = findCommand(targetName);
-    if (cmd) {
-      return await cmd.handler({
-        ...invocation,
-        name: targetName,
-        rawInput,
-        input: rawInput,
-      });
+    if (typeof def?.handler === "function") {
+      return await def.handler({ ...invocation, rawInput });
     }
   }
-
-  if (typeof commandsSvc?.execute === "function") {
-    for (const targetName of candidates) {
-      const line = rawInput ? `/${targetName} ${rawInput}` : `/${targetName}`;
-      try {
-        const res = await commandsSvc.execute({
-          ...invocation,
-          name: targetName,
-          line,
-          rawInput,
-        });
-        if (res && res.kind !== "error") return res;
-      } catch {}
-    }
-  }
-
   return {
     kind: "error",
     text: "当前会话未检测到可用的压缩引擎（/acompact 或 /acp），请确认 dsh-agy-link 或 billion-context 已启用。",
