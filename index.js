@@ -862,7 +862,7 @@ async function pickTitleModel(llm, preferredProvider, preferredModel) {
           ? await llm.discoverModels()
           : [];
     const list = Array.isArray(models) ? models : [];
-    const preferIds = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"];
+    const preferIds = ["gemini-4-neon", "gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-2.5-flash"];
     for (const wanted of preferIds) {
       const hit = list.find(
         (m) =>
@@ -879,7 +879,7 @@ async function pickTitleModel(llm, preferredProvider, preferredModel) {
   } catch {}
   return {
     provider: preferredProvider || "antigravity",
-    model: preferredModel || "gemini-4-hydrogen",
+    model: preferredModel || "gemini-helium",
   };
 }
 
