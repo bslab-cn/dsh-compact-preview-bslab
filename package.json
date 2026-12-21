@@ -1,6 +1,6 @@
 {
   "name": "dsh-compact-preview-bslab",
-  "version": "1.3.1",
+  "version": "1.3.2",
   "description": "DeepSeek Harness (DSH) & DSH Go Context Compact, Preview & Sidebar Power-Pack (BSLab Suite): 65% auto /compact, live-reload HTML error canvas, 3D STL/3MF preview, 16 Office formats (Word/Excel/PPT) open, sidebar auto-pin, live progress monitor, Finder reveal & ZIP export.",
   "type": "module",
   "license": "MIT",
