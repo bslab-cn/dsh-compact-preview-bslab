@@ -1,6 +1,8 @@
-# BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.0)
+# BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.2)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
+>
+> **v1.3.2 更新亮点**：默认工作模型候选与回退值升级为 **Gemini Helium**（保留 Hydrogen 向下兼容）；压缩统一走 DSH 原生 `/compact` 并修正 `/acompact` 转发接口；修复自动压缩不再吞掉输入框草稿，打包 ZIP 不再覆盖同名旧包。
 >
 > *原包名 `dsh-finder-reveal` 全新升级更名为 `dsh-compact-preview-bslab`（BSLab 系列插件）；内部协议与配置 100% 向下兼容。*
 >
