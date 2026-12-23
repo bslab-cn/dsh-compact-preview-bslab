@@ -457,10 +457,19 @@ export function handleViewRequest(
       const total = info.size;
       const rangeHeader = req.headers?.range;
       if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
-        const [startStr, endStr] = rangeHeader.replace(/^bytes=/, "").split("-");
-        const start = Number.parseInt(startStr, 10);
-        const end = endStr ? Math.min(Number.parseInt(endStr, 10), total - 1) : total - 1;
-        if (!Number.isFinite(start) || start < 0 || start >= total || end < start) {
+        const range = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+        let start, end;
+        if (range && total > 0) {
+          if (range[1] === "" && range[2] !== "") {
+            const suffix = Number.parseInt(range[2], 10);
+            start = suffix > 0 ? Math.max(0, total - suffix) : total;
+            end = total - 1;
+          } else {
+            start = Number.parseInt(range[1], 10);
+            end = range[2] === "" ? total - 1 : Math.min(Number.parseInt(range[2], 10), total - 1);
+          }
+        }
+        if (!range || !Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
           res.writeHead(416, { "Content-Range": `bytes */${total}`, "X-Content-Type-Options": "nosniff" });
           res.end();
           return;
@@ -712,7 +721,9 @@ export function cleanGeneratedTitle(raw) {
     .find((line) => line.length > 0) || "";
   s = s
     .replace(/^(?:标题|主题|中心思想|会话标题|Title|Topic)\s*[:：\-—]\s*/i, "")
-    .replace(/^["'“”‘’《》「」『』【】\[\]`*\-•\d.\s]+/, "")
+    // 仅删除带明确分隔符的列表编号，保留年份、型号和版本号。
+    .replace(/^(?:[-*•]\s+|\d{1,3}[.)、．]\s+)/, "")
+    .replace(/^["'“”‘’《》「」『』【】\[\]`]+/, "")
     .replace(/["'“”‘’《》「」『』【】\[\]`。！？!?,，；;:\s]+$/, "")
     .replace(/\s+/g, " ")
     .trim();
