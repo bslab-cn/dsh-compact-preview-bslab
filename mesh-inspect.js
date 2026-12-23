@@ -20,90 +20,104 @@ function analyzeTriangles(triangles) {
   if (triangles.length > MAX_TRIANGLES) {
     throw new Error(`三角面数超过安全上限（${triangles.length} > ${MAX_TRIANGLES}），请先在建模软件中抽稀后再自检`);
   }
+
   let minX = Infinity, minY = Infinity, minZ = Infinity;
   let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  let degenerateTriangles = 0;
-  let invalidVerticesSkipped = 0;
+  let degenerateTriangles = 0, duplicateTriangles = 0, invalidVerticesSkipped = 0;
+  let signedVolume6 = 0;
   const validTriangles = [];
+  const faces = new Set();
   const edgeCounts = new Map();
+
   const addEdge = (a, b) => {
-    if (a === b) return;
     const key = a < b ? `${a}|${b}` : `${b}|${a}`;
     edgeCounts.set(key, (edgeCounts.get(key) || 0) + 1);
   };
 
-  for (let i = 0; i < triangles.length; i++) {
-    const t = triangles[i];
-    if (!isFinitePoint(t[0]) || !isFinitePoint(t[1]) || !isFinitePoint(t[2])) {
+  for (const triangle of triangles) {
+    if (!isFinitePoint(triangle[0]) || !isFinitePoint(triangle[1]) || !isFinitePoint(triangle[2])) {
       invalidVerticesSkipped++;
       continue;
     }
-    const k0 = quantizeVertex(t[0][0], t[0][1], t[0][2]);
-    const k1 = quantizeVertex(t[1][0], t[1][1], t[1][2]);
-    const k2 = quantizeVertex(t[2][0], t[2][1], t[2][2]);
-    if (k0 === k1 || k1 === k2 || k2 === k0) {
+    const keys = triangle.map((vertex) => quantizeVertex(...vertex));
+    if (new Set(keys).size < 3) {
       degenerateTriangles++;
       continue;
     }
-    validTriangles.push(t);
-    for (let k = 0; k < 3; k++) {
-      const p = t[k];
-      if (p[0] < minX) minX = p[0];
-      if (p[1] < minY) minY = p[1];
-      if (p[2] < minZ) minZ = p[2];
-      if (p[0] > maxX) maxX = p[0];
-      if (p[1] > maxY) maxY = p[1];
-      if (p[2] > maxZ) maxZ = p[2];
+
+    const [a, b, c] = triangle;
+    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+    const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+    const crossX = uy * vz - uz * vy;
+    const crossY = uz * vx - ux * vz;
+    const crossZ = ux * vy - uy * vx;
+    if (crossX * crossX + crossY * crossY + crossZ * crossZ < 1e-18) {
+      degenerateTriangles++;
+      continue;
     }
-    addEdge(k0, k1);
-    addEdge(k1, k2);
-    addEdge(k2, k0);
+
+    const faceKey = [...keys].sort().join("|");
+    if (faces.has(faceKey)) {
+      duplicateTriangles++;
+      continue;
+    }
+    faces.add(faceKey);
+    validTriangles.push(triangle);
+    signedVolume6 += a[0] * (b[1] * c[2] - b[2] * c[1])
+      + a[1] * (b[2] * c[0] - b[0] * c[2])
+      + a[2] * (b[0] * c[1] - b[1] * c[0]);
+
+    for (const vertex of triangle) {
+      minX = Math.min(minX, vertex[0]);
+      minY = Math.min(minY, vertex[1]);
+      minZ = Math.min(minZ, vertex[2]);
+      maxX = Math.max(maxX, vertex[0]);
+      maxY = Math.max(maxY, vertex[1]);
+      maxZ = Math.max(maxZ, vertex[2]);
+    }
+    addEdge(keys[0], keys[1]);
+    addEdge(keys[1], keys[2]);
+    addEdge(keys[2], keys[0]);
   }
 
-  let openBoundaryEdges = 0;
-  let nonManifoldEdges = 0;
+  let openBoundaryEdges = 0, nonManifoldEdges = 0;
   for (const count of edgeCounts.values()) {
     if (count === 1) openBoundaryEdges++;
     else if (count > 2) nonManifoldEdges++;
   }
 
-  const hasGeom = validTriangles.length > 0 && Number.isFinite(minX);
-  const sizeX = hasGeom ? Number((maxX - minX).toFixed(2)) : 0;
-  const sizeY = hasGeom ? Number((maxY - minY).toFixed(2)) : 0;
-  const sizeZ = hasGeom ? Number((maxZ - minZ).toFixed(2)) : 0;
-  const center = hasGeom
+  const hasGeometry = validTriangles.length > 0 && Number.isFinite(minX);
+  const sizeX = hasGeometry ? Number((maxX - minX).toFixed(2)) : 0;
+  const sizeY = hasGeometry ? Number((maxY - minY).toFixed(2)) : 0;
+  const sizeZ = hasGeometry ? Number((maxZ - minZ).toFixed(2)) : 0;
+  const center = hasGeometry
     ? [(minX + maxX) / 2, (minY + maxY) / 2, (minZ + maxZ) / 2]
     : [0, 0, 0];
+  const printableSolid = validTriangles.length > 0
+    && Math.abs(signedVolume6) > 1e-9
+    && sizeX > 0 && sizeY > 0 && sizeZ > 0
+    && openBoundaryEdges === 0 && nonManifoldEdges === 0;
 
-  // Downsample uniformly for fast interactive Canvas 3D preview
   const step = validTriangles.length > MAX_PREVIEW_TRIANGLES
     ? Math.ceil(validTriangles.length / MAX_PREVIEW_TRIANGLES)
     : 1;
   const preview = [];
   for (let i = 0; i < validTriangles.length; i += step) {
-    const t = validTriangles[i];
-    preview.push([
-      Number((t[0][0] - center[0]).toFixed(3)),
-      Number((t[0][1] - center[1]).toFixed(3)),
-      Number((t[0][2] - center[2]).toFixed(3)),
-      Number((t[1][0] - center[0]).toFixed(3)),
-      Number((t[1][1] - center[1]).toFixed(3)),
-      Number((t[1][2] - center[2]).toFixed(3)),
-      Number((t[2][0] - center[0]).toFixed(3)),
-      Number((t[2][1] - center[1]).toFixed(3)),
-      Number((t[2][2] - center[2]).toFixed(3)),
-    ]);
+    const triangle = validTriangles[i];
+    preview.push(triangle.flatMap((vertex) => vertex.map((value, axis) => Number((value - center[axis]).toFixed(3)))));
   }
 
   return {
     triangles: validTriangles.length,
     degenerateTriangles,
+    duplicateTriangles,
     invalidVerticesSkipped,
     bounds: { sizeX, sizeY, sizeZ },
-    fitsBambuH2C: sizeX <= 325 && sizeY <= 320 && sizeZ <= 325,
+    fitsBambuH2C: printableSolid && sizeX <= 325 && sizeY <= 320 && sizeZ <= 325,
     openBoundaryEdges,
     nonManifoldEdges,
-    watertight: validTriangles.length > 0 && openBoundaryEdges === 0 && nonManifoldEdges === 0,
+    watertight: printableSolid,
+    printableSolid,
     preview,
   };
 }
@@ -166,42 +180,142 @@ function parseXmlTagAttrs(attrText) {
 }
 
 export function parse3mfModelXml(xml) {
-  // 按 <mesh> 分块解析并支持任意顺序的属性（x/y/z、v1/v2/v3），兼容多部件 3MF
-  const meshBlocks = [];
-  const meshRe = /<mesh\b[^>]*>([\s\S]*?)<\/mesh>/gi;
-  let mm;
-  while ((mm = meshRe.exec(xml)) !== null) {
-    meshBlocks.push(mm[1]);
-  }
-  const blocks = meshBlocks.length > 0 ? meshBlocks : [xml];
-  const triangles = [];
+  const modelAttrs = parseXmlTagAttrs((/<model\b([^>]*)>/i.exec(xml) || [])[1] || "");
+  const unit = (modelAttrs.unit || "millimeter").toLowerCase();
+  const unitToMillimeters = {
+    micron: 0.001,
+    millimeter: 1,
+    centimeter: 10,
+    meter: 1000,
+    inch: 25.4,
+    foot: 304.8,
+  }[unit];
+  if (!unitToMillimeters) throw new Error(`不支持的 3MF 模型单位：${unit}`);
 
-  for (const block of blocks) {
-    const vertices = [];
-    const vRe = /<vertex\b([^>]*?)\/?>/gi;
-    let m;
-    while ((m = vRe.exec(block)) !== null) {
-      const attrs = parseXmlTagAttrs(m[1]);
-      if (attrs.x !== undefined && attrs.y !== undefined && attrs.z !== undefined) {
-        vertices.push([Number(attrs.x), Number(attrs.y), Number(attrs.z)]);
-      }
-    }
-    const tRe = /<triangle\b([^>]*?)\/?>/gi;
-    while ((m = tRe.exec(block)) !== null) {
-      const attrs = parseXmlTagAttrs(m[1]);
-      const a = vertices[Number(attrs.v1)];
-      const b = vertices[Number(attrs.v2)];
-      const c = vertices[Number(attrs.v3)];
-      if (a && b && c) {
-        triangles.push([a, b, c]);
-        if (triangles.length > MAX_TRIANGLES) {
-          throw new Error(`3MF 三角面数超过安全上限（> ${MAX_TRIANGLES}）`);
+  const objects = new Map();
+  const objectPattern = /<object\b([^>]*)>([\s\S]*?)<\/object>/gi;
+  let objectMatch;
+  while ((objectMatch = objectPattern.exec(xml)) !== null) {
+    const objectAttrs = parseXmlTagAttrs(objectMatch[1]);
+    const objectId = objectAttrs.id;
+    if (!objectId) continue;
+    const body = objectMatch[2];
+    let meshTriangles = null;
+    const meshMatch = /<mesh\b[^>]*>([\s\S]*?)<\/mesh>/i.exec(body);
+    if (meshMatch) {
+      const vertices = [];
+      const vertexPattern = /<vertex\b([^>]*?)\/?\s*>/gi;
+      let vertexMatch;
+      while ((vertexMatch = vertexPattern.exec(meshMatch[1])) !== null) {
+        const attrs = parseXmlTagAttrs(vertexMatch[1]);
+        if (attrs.x !== undefined && attrs.y !== undefined && attrs.z !== undefined) {
+          vertices.push([
+            Number(attrs.x) * unitToMillimeters,
+            Number(attrs.y) * unitToMillimeters,
+            Number(attrs.z) * unitToMillimeters,
+          ]);
         }
       }
+
+      meshTriangles = [];
+      const trianglePattern = /<triangle\b([^>]*?)\/?\s*>/gi;
+      let triangleMatch;
+      while ((triangleMatch = trianglePattern.exec(meshMatch[1])) !== null) {
+        const attrs = parseXmlTagAttrs(triangleMatch[1]);
+        const triangle = [vertices[Number(attrs.v1)], vertices[Number(attrs.v2)], vertices[Number(attrs.v3)]];
+        if (triangle.every(Boolean)) meshTriangles.push(triangle);
+      }
+    }
+
+    const components = [];
+    const componentPattern = /<component\b([^>]*?)\/?\s*>/gi;
+    let componentMatch;
+    while ((componentMatch = componentPattern.exec(body)) !== null) {
+      const attrs = parseXmlTagAttrs(componentMatch[1]);
+      if (attrs.objectid) components.push({ id: attrs.objectid, transform: attrs.transform || "" });
+    }
+    objects.set(objectId, { mesh: meshTriangles, components });
+  }
+
+  const buildMatch = /<build\b[^>]*>([\s\S]*?)<\/build>/i.exec(xml);
+  const buildItems = [];
+  if (buildMatch) {
+    const itemPattern = /<item\b([^>]*?)\/?\s*>/gi;
+    let itemMatch;
+    while ((itemMatch = itemPattern.exec(buildMatch[1])) !== null) {
+      const attrs = parseXmlTagAttrs(itemMatch[1]);
+      if (attrs.objectid) buildItems.push({ id: attrs.objectid, transform: attrs.transform || "" });
     }
   }
-  if (triangles.length === 0) throw new Error("3MF 模型中未检测到有效三角网格");
-  return { format: "3mf", ...analyzeTriangles(triangles) };
+
+  const triangles = [];
+  const unresolvedIds = new Set();
+  const transformPoint = (point, rawTransform) => {
+    if (!rawTransform) return point;
+    const matrix = rawTransform.trim().split(/[\s,]+/).map(Number);
+    if (matrix.length !== 12 || matrix.some((value) => !Number.isFinite(value))) {
+      throw new Error("3MF 包含无法识别的变换矩阵");
+    }
+    const [x, y, z] = point;
+    return [
+      matrix[0] * x + matrix[3] * y + matrix[6] * z + matrix[9],
+      matrix[1] * x + matrix[4] * y + matrix[7] * z + matrix[10],
+      matrix[2] * x + matrix[5] * y + matrix[8] * z + matrix[11],
+    ];
+  };
+  const composeTransforms = (inner, outer) => {
+    if (!inner) return outer;
+    if (!outer) return inner;
+    const basis = [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]
+      .map((point) => transformPoint(transformPoint(point, inner), outer));
+    const [origin, xAxis, yAxis, zAxis] = basis;
+    return [
+      xAxis[0] - origin[0], xAxis[1] - origin[1], xAxis[2] - origin[2],
+      yAxis[0] - origin[0], yAxis[1] - origin[1], yAxis[2] - origin[2],
+      zAxis[0] - origin[0], zAxis[1] - origin[1], zAxis[2] - origin[2],
+      origin[0], origin[1], origin[2],
+    ].join(" ");
+  };
+  const visitObject = (id, parentTransform, ancestors) => {
+    const object = objects.get(String(id));
+    if (!object) {
+      unresolvedIds.add(String(id));
+      return;
+    }
+    if (ancestors.has(String(id))) throw new Error("3MF components 存在循环引用");
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(String(id));
+    for (const triangle of object.mesh || []) {
+      triangles.push(triangle.map((point) => transformPoint(point, parentTransform)));
+    }
+    for (const component of object.components) {
+      visitObject(component.id, composeTransforms(component.transform, parentTransform), nextAncestors);
+    }
+  };
+
+  if (buildMatch) {
+    for (const item of buildItems) visitObject(item.id, item.transform, new Set());
+  } else {
+    // 旧版对象片段不包含 build，只报告资源几何，调用方不能把结果当成实际打印配置。
+    for (const object of objects.values()) if (object.mesh) triangles.push(...object.mesh);
+  }
+  if (triangles.length === 0) throw new Error("3MF 模型中未检测到有效构建网格");
+
+  const geometry = analyzeTriangles(triangles);
+  const fullySupported = unresolvedIds.size === 0;
+  const warning = !fullySupported
+    ? `存在未解析的跨文件或外部对象引用（${[...unresolvedIds].join(", ")}），尺寸与水密无法完整判断`
+    : buildMatch ? "" : "该 .model 片段没有 build，结果只代表资源网格，不代表实际打印构建";
+  return {
+    format: "3mf",
+    ...geometry,
+    unit: "millimeter",
+    sourceUnit: unit,
+    scope: buildMatch ? "build" : "resources-only",
+    fullySupported,
+    warning,
+    ...(fullySupported ? {} : { printableSolid: false, watertight: false, fitsBambuH2C: false }),
+  };
 }
 
 export function detectLocal3dEngines() {
@@ -287,7 +401,10 @@ export function inspectMeshFile(filePath) {
     } catch {
       entryList = ["3D/3dmodel.model"];
     }
-    const targetEntries = entryList.length > 0 ? entryList.slice(0, 24) : ["3D/3dmodel.model"];
+    const rootEntry = entryList.find((entry) => entry.toLowerCase() === "3d/3dmodel.model");
+    if (!rootEntry) throw new Error("3MF 缺少标准主模型 3D/3dmodel.model，无法确定实际 build");
+    const extraModelEntries = entryList.filter((entry) => entry !== rootEntry);
+    const targetEntries = [rootEntry];
     const xmlParts = [];
     const totalDeadline = Date.now() + 20_000;
     let totalXmlBytes = 0;
@@ -317,7 +434,15 @@ export function inspectMeshFile(filePath) {
     if (xmlParts.length === 0) {
       throw new Error("3MF 压缩包内未找到可读的 .model 网格文件");
     }
-    return { ...parse3mfModelXml(xmlParts.join("\n")), engines: detectLocal3dEngines() };
+    const parsed = parse3mfModelXml(xmlParts.join("\n"));
+    if (extraModelEntries.length > 0) {
+      parsed.fullySupported = false;
+      parsed.printableSolid = false;
+      parsed.watertight = false;
+      parsed.fitsBambuH2C = false;
+      parsed.warning = `压缩包含多个 .model 文件（${extraModelEntries.length + 1} 个），当前无法完整解析跨文件/多盘引用；尺寸仅按主模型 build 估算`;
+    }
+    return { ...parsed, engines: detectLocal3dEngines() };
   }
   throw new Error(`暂不支持的 3D 网格格式：${ext}`);
 }

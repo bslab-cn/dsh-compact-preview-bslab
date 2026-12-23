@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -294,4 +295,68 @@ test("第7轮安全攻防：CSRF Origin:null/cross-site拦截、敏感路径与�
 
   // 7. 3MF 恶意路径参数拒绝
   assert.throws(() => inspectMeshFile("-evil.3mf"), /无效的 3D 模型路径/);
+});
+
+
+test("3MF build units, scaled and repeated instances, unused objects, and component transforms", () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "dsh-3mf-integration-"));
+  const makeArchive = (name, xml) => {
+    const modelDir = join(tempDir, name, "3D");
+    mkdirSync(modelDir, { recursive: true });
+    writeFileSync(join(modelDir, "3dmodel.model"), xml);
+    const archive = join(tempDir, `${name}.3mf`);
+    execFileSync("zip", ["-q", archive, "3D/3dmodel.model"], { cwd: join(tempDir, name) });
+    return inspectMeshFile(archive);
+  };
+  const tetra = (width) => `<object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="${width}" y="0" z="0"/><vertex x="0" y="1" z="0"/><vertex x="0" y="0" z="1"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/><triangle v1="0" v2="3" v3="2"/><triangle v1="1" v2="2" v3="3"/></triangles></mesh></object>`;
+  try {
+    const build = (items, unit = "millimeter", resources = tetra(20)) => `<model unit="${unit}"><resources>${resources}</resources><build>${items}</build></model>`;
+    assert.equal(makeArchive("mm", build('<item objectid="1"/>')).bounds.sizeX, 20);
+    assert.equal(makeArchive("inch", build('<item objectid="1"/>', "inch")).bounds.sizeX, 508);
+    assert.equal(makeArchive("scaled", build('<item objectid="1" transform="2 0 0 0 1 0 0 0 1 0 0 0"/>', "millimeter", tetra(200))).bounds.sizeX, 400);
+    assert.equal(makeArchive("places", build('<item objectid="1"/><item objectid="1" transform="1 0 0 0 1 0 0 0 1 350 0 0"/>')).bounds.sizeX, 370);
+    const unused = `${tetra(20)}${tetra(400).replaceAll('id="1"', 'id="2"')}`;
+    assert.equal(makeArchive("not-built", build('<item objectid="1"/>', "millimeter", unused)).bounds.sizeX, 20);
+    const multiDir = join(tempDir, "multi");
+    const multiModelDir = join(multiDir, "3D");
+    mkdirSync(join(multiModelDir, "Objects"), { recursive: true });
+    writeFileSync(join(multiModelDir, "3dmodel.model"), build('<item objectid="1"/>'));
+    writeFileSync(join(multiModelDir, "Objects", "part.model"), `<model unit="millimeter"><resources>${tetra(9)}</resources></model>`);
+    const multiArchive = join(tempDir, "multi.3mf");
+    execFileSync("zip", ["-q", multiArchive, "3D/3dmodel.model", "3D/Objects/part.model"], { cwd: multiDir });
+    const multiResult = inspectMeshFile(multiArchive);
+    assert.equal(multiResult.fullySupported, false);
+    assert.equal(multiResult.printableSolid, false);
+    assert.match(multiResult.warning, /无法完整解析跨文件/);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+  const xml = `<model unit="centimeter"><resources>
+    <object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="1" z="0"/><vertex x="0" y="0" z="1"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="1" v3="3"/><triangle v1="0" v2="3" v3="2"/><triangle v1="1" v2="2" v3="3"/></triangles></mesh></object>
+    <object id="2"><components><component objectid="1" transform="2 0 0 0 1 0 0 0 1 0 0 0"/></components></object>
+    <object id="3"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="40" y="0" z="0"/><vertex x="0" y="1" z="0"/><vertex x="0" y="0" z="1"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/></triangles></mesh></object>
+  </resources><build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 35 0 0"/></build></model>`;
+  const parsed = parse3mfModelXml(xml);
+  assert.equal(parsed.bounds.sizeX, 40);
+  assert.equal(parsed.scope, "build");
+  const resourcesOnly = parse3mfModelXml(xml.replace(/<build>[\s\S]*?<\/build>/, ""));
+  assert.equal(resourcesOnly.scope, "resources-only");
+  assert.match(resourcesOnly.warning, /不代表实际打印构建/);
+});
+
+test("STL coincident duplicate faces and zero-volume planar shells are not printable solids", () => {
+  const triangle = `facet normal 0 0 1 outer loop vertex 0 0 0 vertex 1 0 0 vertex 0 1 0 endloop endfacet`;
+  const duplicate = parseStlBuffer(Buffer.from(`solid x ${triangle} ${triangle} endsolid x`));
+  assert.equal(duplicate.duplicateTriangles, 1);
+  assert.equal(duplicate.watertight, false);
+  assert.equal(duplicate.fitsBambuH2C, false);
+  const planar = `solid p
+    facet normal 0 0 1 outer loop vertex 0 0 0 vertex 1 0 0 vertex 0 1 0 endloop endfacet
+    facet normal 0 0 1 outer loop vertex 0 0 0 vertex 0 1 0 vertex 1 1 0 endloop endfacet
+    facet normal 0 0 1 outer loop vertex 0 0 0 vertex 1 1 0 vertex 1 0 0 endloop endfacet
+    facet normal 0 0 1 outer loop vertex 1 0 0 vertex 1 1 0 vertex 0 1 0 endloop endfacet
+    endsolid p`;
+  const flat = parseStlBuffer(Buffer.from(planar));
+  assert.equal(flat.openBoundaryEdges, 0);
+  assert.equal(flat.watertight, false);
 });

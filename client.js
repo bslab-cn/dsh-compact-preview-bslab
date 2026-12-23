@@ -1595,11 +1595,17 @@ table[data-dfr-table="1"] code {
           tris = Array.isArray(data.preview) ? data.preview : [];
           const b = data.bounds || { sizeX: 0, sizeY: 0, sizeZ: 0 };
           radius = Math.max(0.001, Math.hypot(b.sizeX, b.sizeY, b.sizeZ) / 2);
-          const seal = data.watertight
-            ? "✅ 水密闭合（Manifold OK）"
-            : `⚠️ 非闭合：开放边 ${data.openBoundaryEdges} · 非流形边 ${data.nonManifoldEdges}`;
-          const bed = data.fitsBambuH2C ? "✅ 适配 Bambu H2C" : "⚠️ 超出 H2C 打印床";
-          statusEl.textContent = `${seal} ｜ 尺寸 ${b.sizeX} × ${b.sizeY} × ${b.sizeZ} mm ｜ ${bed} ｜ 面片 ${data.triangles.toLocaleString()} ｜ 引擎：${(data.engines || []).join("/")}`;
+          const canJudge = data.fullySupported !== false && data.scope !== "resources-only";
+          const seal = !canJudge
+            ? "⚠️ 无法判断实体闭合"
+            : data.watertight
+              ? "✅ 水密闭合（Manifold OK）"
+              : `⚠️ 非闭合：开放边 ${data.openBoundaryEdges} · 非流形边 ${data.nonManifoldEdges}`;
+          const bed = !canJudge
+            ? "⚠️ 无法判断完整构建尺寸"
+            : data.fitsBambuH2C ? "✅ 适配 Bambu H2C" : "⚠️ 超出 H2C 打印床";
+          const warning = data.warning ? ` ｜ ${data.warning}` : "";
+          statusEl.textContent = `${seal} ｜ 尺寸 ${b.sizeX} × ${b.sizeY} × ${b.sizeZ} mm ｜ ${bed} ｜ 面片 ${data.triangles.toLocaleString()} ｜ 引擎：${(data.engines || []).join("/")}${warning}`;
           draw();
         })
         .catch((err) => {
