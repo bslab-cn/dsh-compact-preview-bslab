@@ -2991,6 +2991,66 @@ function hasDshConnectionGate(connection) {
   );
 }
 
+// Both package names share ownership per host service. An unloaded scope must
+// never be reactivated by a later cleanup from a different package.
+function registerPreviewGroup(scope, service, key, definitions) {
+  const symbol = Symbol.for("dsh.compact-preview.registrations.v1");
+  const services = globalThis[symbol] ??= new WeakMap();
+  const groups = services.get(service) ?? new Map();
+  services.set(service, groups);
+  const group = groups.get(key) ?? { owner: null, candidates: new Set() };
+  groups.set(key, group);
+
+  const activate = () => {
+    if (group.owner) return;
+    for (const candidate of group.candidates) {
+      group.owner = candidate;
+      try {
+        candidate.install();
+        return;
+      } catch {
+        candidate.release();
+        group.owner = null;
+        group.candidates.delete(candidate);
+        writePluginLog("preview registration failed", { group: key });
+      }
+    }
+  };
+  const register = () => {
+    const disposers = [];
+    const candidate = {
+      install() {
+        if (key !== "routes") {
+          let listed;
+          try { listed = service.list?.(); } catch {}
+          if (Array.isArray(listed) && listed.some((item) =>
+            String(item?.name ?? item?.id ?? item).replace(/^\//, "") === key
+          )) return;
+        }
+        for (const def of definitions) disposers.push(service.register(def));
+      },
+      release() {
+        for (const off of disposers.splice(0).reverse()) {
+          try { if (typeof off === "function") off(); else off?.dispose?.(); } catch {}
+        }
+      },
+    };
+    group.candidates.add(candidate);
+    activate();
+    return () => {
+      if (!group.candidates.delete(candidate)) return;
+      if (group.owner === candidate) {
+        candidate.release();
+        group.owner = null;
+        activate();
+      }
+      if (!group.candidates.size) groups.delete(key);
+    };
+  };
+  if (typeof scope?.effect === "function") scope.effect(register);
+  else register();
+}
+
 function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspaceRegistry, autoPinCtrl) {
   if (!webServer || typeof webServer.register !== "function") return false;
   if (!hasDshConnectionGate(connection)) {
@@ -3031,44 +3091,7 @@ function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspa
         ]
       : []),
   ];
-  const handoffKey = Symbol.for("dsh.finder-route-handoff");
-  const managers = globalThis[handoffKey] instanceof WeakMap ? globalThis[handoffKey] : (globalThis[handoffKey] = new WeakMap());
-  const manager = managers.get(webServer) || { owner: null, candidates: [] };
-  managers.set(webServer, manager);
-  const candidate = {
-    alive: true,
-    cleanup: null,
-    install: () => {
-      const disposers = routes.map((route) => webServer.register(route));
-      return () => {
-        for (const disposer of disposers) {
-          try { if (typeof disposer === "function") disposer(); else disposer?.dispose?.(); } catch {}
-        }
-      };
-    },
-  };
-  const activateNext = () => {
-    if (manager.owner) return;
-    const next = manager.candidates.find((item) => item.alive);
-    if (!next) return;
-    manager.owner = next;
-    next.cleanup = next.install();
-  };
-  manager.candidates.push(candidate);
-  const retire = () => {
-    candidate.alive = false;
-    manager.candidates = manager.candidates.filter((item) => item.alive);
-    if (manager.owner !== candidate) return;
-    try { candidate.cleanup?.(); } catch {}
-    manager.owner = null;
-    Promise.resolve().then(activateNext);
-  };
-  const registerCandidate = () => {
-    activateNext();
-    return retire;
-  };
-  if (typeof scope?.effect === "function") scope.effect(registerCandidate);
-  else registerCandidate();
+  registerPreviewGroup(scope, webServer, "routes", routes);
   writePluginLog("webServer exact routes registered with DSH connection admission gate", { paths: routes.map((r) => r.path) });
   return true;
 }
@@ -3212,18 +3235,9 @@ export function apply(ctx, config = {}) {
 
   // Register /title command (works on both Desktop and DSH Go mobile).
   const commandsSvc = safeCtxGet(ctx, "commands");
-  const titleOwnerSymbol = Symbol.for("dsh.compact-preview.title-command-owner");
-  const titleOwnerToken = {};
-  const titleAlreadyRegistered = Boolean(commandsSvc?.[titleOwnerSymbol]) || (() => {
-    try {
-      const listed = commandsSvc?.list?.();
-      return Array.isArray(listed) && listed.some((command) => String(command?.name || command?.id || "").replace(/^\//, "") === "title");
-    } catch { return false; }
-  })();
   if (commandsSvc && typeof commandsSvc.register === "function") {
-    if (!titleAlreadyRegistered) {
-    try {
-      const disposeCmd = commandsSvc.register({
+    registerPreviewGroup(ctx, commandsSvc, "title", [
+      {
         name: "title",
         description: "自动提炼本会话中心思想作为标题（或 /title 自定义标题）",
         input: { hint: "[留空自动提炼 | 自定义标题]" },
@@ -3256,21 +3270,10 @@ export function apply(ctx, config = {}) {
           titles.rename(session, topic);
           return ok(`已根据本线程中心思想更新标题为：**${topic}**`);
         },
-      });
-      commandsSvc[titleOwnerSymbol] = titleOwnerToken;
-      if (typeof ctx.effect === "function") {
-        ctx.effect(() => () => {
-          if (commandsSvc[titleOwnerSymbol] === titleOwnerToken) delete commandsSvc[titleOwnerSymbol];
-          if (typeof disposeCmd === "function") disposeCmd();
-          else disposeCmd?.dispose?.();
-        });
-      }
-    } catch {}
-    }
-
-    // Register /pin command for one-click pinning of the current project workspace (Desktop + Mobile DSH Go).
-    try {
-      const disposePinCmd = commandsSvc.register({
+      },
+    ]);
+    registerPreviewGroup(ctx, commandsSvc, "pin", [
+      {
         name: "pin",
         description: "一键置顶或取消置顶当前项目工作区（支持 /pin top | unpin | list）",
         input: { hint: "[留空切换置顶 | top 移到最顶 | unpin 取消置顶 | list 查看置顶清单]" },
@@ -3331,18 +3334,10 @@ export function apply(ctx, config = {}) {
               : `已取消置顶项目 **${label}**。`,
           );
         },
-      });
-      if (typeof ctx.effect === "function") {
-        ctx.effect(() => () => {
-          if (typeof disposePinCmd === "function") disposePinCmd();
-          else disposePinCmd?.dispose?.();
-        });
-      }
-    } catch {}
-
-    // Register /autopin command to inspect/toggle/clear auto-pin-on-reply reminders.
-    try {
-      const disposeAutoPinCmd = commandsSvc.register({
+      },
+    ]);
+    registerPreviewGroup(ctx, commandsSvc, "autopin", [
+      {
         name: "autopin",
         description: "管理“AI回完/审批自动置顶，看过或回复即自动缩回”提醒（支持 /autopin on | off | clear | viewed）",
         input: { hint: "[留空查看状态 | on 开启 | off 关闭 | clear 一键撤销全部自动置顶 | viewed <sid> 标记已看缩回]" },
@@ -3393,14 +3388,8 @@ export function apply(ctx, config = {}) {
             "可用指令：`/autopin on` 开启 · `/autopin off` 关闭 · `/autopin clear` 一键全部撤回",
           ].join("\n"));
         },
-      });
-      if (typeof ctx.effect === "function") {
-        ctx.effect(() => () => {
-          if (typeof disposeAutoPinCmd === "function") disposeAutoPinCmd();
-          else disposeAutoPinCmd?.dispose?.();
-        });
-      }
-    } catch {}
+      },
+    ]);
 
     // /compact 桥接已统一由 dsh-go-effort 维护，避免两插件重复抢注同一命令名。
   }

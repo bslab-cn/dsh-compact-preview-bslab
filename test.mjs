@@ -33,6 +33,53 @@ import {
   writeWorkspacePinState,
 } from "./index.js";
 
+test("预览命令与路由按宿主交接，卸载顺序和重复加载不影响其他宿主", async () => {
+  const second = await import("./index.js?reload");
+  function host() {
+    const routes = new Map(), commands = new Map(), duplicates = [];
+    const register = (table, key) => (def) => {
+      const id = def[key];
+      if (table.has(id)) duplicates.push(id);
+      table.set(id, def);
+      return () => table.delete(id);
+    };
+    const services = {
+      webServer: { register: register(routes, "path") },
+      commands: { register: register(commands, "name"), list: () => [...commands.values()] },
+      connection: { requestRejection: () => 401 },
+    };
+    const mount = (install) => {
+      const cleanups = [];
+      install({
+        ...services,
+        get(name) { return services[name]; },
+        effect(fn) { const off = fn(); if (typeof off === "function") cleanups.push(off); },
+      });
+      return () => { for (const off of cleanups.splice(0).reverse()) off(); };
+    };
+    const keys = () => [...routes.keys(), ...commands.keys()].sort();
+    return { mount, keys, commands, duplicates };
+  }
+  const other = host(), stopOther = other.mount(second.apply);
+  const expected = other.keys();
+  assert.ok(expected.includes("title") && expected.includes("/plugins/finder-reveal/view"));
+  for (const drop of [0, 1]) {
+    const shared = host();
+    const stops = [shared.mount(apply), shared.mount(second.apply)];
+    const first = shared.commands.get("title");
+    assert.deepEqual(shared.keys(), expected);
+    stops[drop]();
+    assert.deepEqual(shared.keys(), expected);
+    assert.equal(shared.commands.get("title") === first, drop === 1);
+    stops[1 - drop]();
+    assert.deepEqual(shared.duplicates, []);
+    assert.deepEqual(shared.keys(), []);
+    assert.deepEqual(other.keys(), expected);
+  }
+  stopOther();
+  assert.deepEqual(other.keys(), []);
+});
+
 test("normalizeLocalPath handles file:// URLs, encodings, tilde, and line suffixes", () => {
   assert.equal(
     normalizeLocalPath("file:///Users/demo/Documents/dsh%E8%B0%83%E4%BC%98/notes.md#L10-L20"),
