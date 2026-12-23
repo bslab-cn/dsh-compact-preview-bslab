@@ -1177,9 +1177,14 @@ table[data-dfr-table="1"] code {
         'textarea[data-testid*="composer"]',
         "[data-composer] textarea",
         '[data-composer] [role="textbox"][contenteditable="true"]',
-        '[role="textbox"][contenteditable="true"]',
-        '[contenteditable="true"]',
-        "textarea",
+        '[data-composer-card] [contenteditable="true"]',
+        '[data-composer-dock] [contenteditable="true"]',
+        '[data-composer-card] textarea',
+        '[data-composer-dock] textarea',
+        '[class*="composer"] textarea',
+        '[class*="Composer"] textarea',
+        '[class*="composer"] [contenteditable="true"]',
+        '[class*="Composer"] [contenteditable="true"]',
       ];
       for (const sel of selectors) {
         const nodes = Array.from(document.querySelectorAll(sel)).filter(isVisibleInput);
@@ -1198,21 +1203,27 @@ table[data-dfr-table="1"] code {
       return String(raw ?? "").replace(/\u200b/g, "").trim().length > 0;
     }
 
+    function shouldSubmitComposerCommand({ connected, sameInput, sameSession, generationCurrent, actualText, expectedText, attachmentsUnchanged }) {
+      const normalize = (value) => String(value ?? "").replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
+      return Boolean(connected && sameInput && sameSession && generationCurrent && attachmentsUnchanged && normalize(actualText) === normalize(expectedText));
+    }
+
+    let composerSubmitGeneration = 0;
+
     function triggerComposerSubmit(inputEl) {
-      const scope =
-        inputEl.closest('form, [data-composer], [class*="composer"], [class*="Composer"]') ??
-        inputEl.parentElement?.parentElement ??
-        document;
+      const scope = inputEl.closest('[data-composer], [data-composer-card], [data-composer-dock], [data-testid*="composer"], form[class*="composer"], form[class*="Composer"], [class*="composer"], [class*="Composer"]');
+      if (!scope || !inputEl.isConnected || !isVisibleInput(inputEl)) return false;
       const sendBtns = Array.from(scope.querySelectorAll("button")).filter((btn) => {
         if (!isVisibleInput(btn) || btn.disabled) return false;
         if (btn.type === "submit") return true;
         const hint = `${btn.getAttribute("aria-label") ?? ""} ${btn.getAttribute("title") ?? ""} ${btn.getAttribute("data-testid") ?? ""} ${btn.textContent ?? ""}`.toLowerCase();
-        return /(?:^|\b)(send|submit|发送|提交)(?:\b|$)/.test(hint) && !/(cancel|stop|停止|取消)/.test(hint);
+        return /(?:send(?:\s+message)?|submit|发送(?:消息)?|提交)/.test(hint) && !/(cancel|stop|停止|取消)/.test(hint);
       });
       if (sendBtns.length > 0) {
         sendBtns[sendBtns.length - 1].click();
         return true;
       }
+      if (!(inputEl instanceof HTMLElement) || !inputEl.isContentEditable || !scope.matches('[data-composer], [data-composer-card], [data-composer-dock], [class*="composer"], [class*="Composer"]')) return false;
       inputEl.focus();
       const evInit = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
       inputEl.dispatchEvent(new KeyboardEvent("keydown", evInit));
@@ -1226,6 +1237,12 @@ table[data-dfr-table="1"] code {
       const inputEl = findComposerInput();
       if (!inputEl) {
         showToast("未找到底部聊天输入框");
+        return false;
+      }
+      const composerScope = inputEl.closest('form, [data-composer], [data-composer-card], [data-composer-dock], [class*="composer"], [class*="Composer"]');
+      const hasAttachments = Array.from(composerScope?.querySelectorAll('input[type="file"]') ?? []).some((field) => (field.files?.length ?? 0) > 0);
+      if (/^\/(?:compact|acompact|acp)$/.test(String(text).trim()) && (composerHasDraft(inputEl) || hasAttachments)) {
+        showToast("输入框里有未发送的内容或附件，请先发送或清空再压缩");
         return false;
       }
       inputEl.focus();
@@ -1259,19 +1276,29 @@ table[data-dfr-table="1"] code {
       }
 
       if (autoSubmit) {
-        const submittedText = inputEl instanceof HTMLInputElement || inputEl instanceof HTMLTextAreaElement
-          ? inputEl.value
-          : String(inputEl.innerText ?? inputEl.textContent ?? "");
-        const attachmentSnapshot = Array.from(inputEl.closest('form, [data-composer], [class*="composer"], [class*="Composer"]')?.querySelectorAll('input[type="file"]') ?? [])
+        const expectedText = String(text).replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
+        const attachmentSnapshot = Array.from(inputEl.closest('form, [data-composer], [data-composer-card], [data-composer-dock], [class*="composer"], [class*="Composer"]')?.querySelectorAll('input[type="file"]') ?? [])
           .map((field) => Array.from(field.files ?? []).map((file) => `${file.name}:${file.size}:${file.lastModified}`).join("|")).join(";");
+        const expectedSession = detectCurrentPageSessionId() || latestDockSessionId || "__default__";
+        const generation = ++composerSubmitGeneration;
         requestAnimationFrame(() => setTimeout(() => {
+          if (generation !== composerSubmitGeneration) return;
           const liveInput = findComposerInput();
-          const liveText = liveInput instanceof HTMLInputElement || liveInput instanceof HTMLTextAreaElement
+          const liveText = String(liveInput instanceof HTMLInputElement || liveInput instanceof HTMLTextAreaElement
             ? liveInput.value
-            : String(liveInput?.innerText ?? liveInput?.textContent ?? "");
-          const liveAttachmentSnapshot = Array.from(inputEl.closest('form, [data-composer], [class*="composer"], [class*="Composer"]')?.querySelectorAll('input[type="file"]') ?? [])
+            : liveInput?.innerText ?? liveInput?.textContent ?? "").replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
+          const liveAttachmentSnapshot = Array.from(inputEl.closest('form, [data-composer], [data-composer-card], [data-composer-dock], [class*="composer"], [class*="Composer"]')?.querySelectorAll('input[type="file"]') ?? [])
             .map((field) => Array.from(field.files ?? []).map((file) => `${file.name}:${file.size}:${file.lastModified}`).join("|")).join(";");
-          if (!inputEl.isConnected || liveInput !== inputEl || liveText !== submittedText || liveAttachmentSnapshot !== attachmentSnapshot) return;
+          const liveSession = detectCurrentPageSessionId() || latestDockSessionId || "__default__";
+          if (!shouldSubmitComposerCommand({
+            connected: inputEl.isConnected,
+            sameInput: liveInput === inputEl,
+            sameSession: liveSession === expectedSession,
+            generationCurrent: generation === composerSubmitGeneration,
+            actualText: liveText,
+            expectedText,
+            attachmentsUnchanged: liveAttachmentSnapshot === attachmentSnapshot,
+          })) return;
           triggerComposerSubmit(inputEl);
         }, 80));
       }
@@ -2247,7 +2274,7 @@ table[data-dfr-table="1"] code {
           };
           tick();
           const timer = setInterval(tick, 2500);
-          return () => clearInterval(timer);
+          return () => { clearInterval(timer); composerSubmitGeneration += 1; };
         }, []);
 
         const onCompactClick = () => {
@@ -5297,6 +5324,7 @@ table[data-dfr-table="1"] code {
     exports.readContextPercent = readContextPercent;
     exports.createAutoCompactController = createAutoCompactController;
     exports.composerHasDraft = composerHasDraft;
+    exports.shouldSubmitComposerCommand = shouldSubmitComposerCommand;
     exports.installWorkspacePinController = installWorkspacePinController;
     exports.installSessionAutoPinBadgeController = installSessionAutoPinBadgeController;
     exports.hideDshBriefBlocks = hideDshBriefBlocks;

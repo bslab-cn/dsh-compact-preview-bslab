@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
 
 import { Readable } from "node:stream";
@@ -40,6 +41,34 @@ test("normalizeLocalPath handles file:// URLs, encodings, tilde, and line suffix
   assert.equal(normalizeLocalPath("~/Documents/demo.txt:42:8"), join(homedir(), "Documents/demo.txt"));
   assert.equal(normalizeLocalPath("`/Users/demo/a.png`"), "/Users/demo/a.png");
   assert.equal(normalizeLocalPath("relative/path.txt"), "");
+});
+
+test("路径预览保留字面 #、?、%20，URL 解码一次并按真实文件优先", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dsh-preview-path-"));
+  try {
+    const paths = ["订单%201.html", "订单 1.html", "进度.html#2.html", "进度.html", "样本#1.html", "报价?确认.html"];
+    const contents = new Map();
+    const mockRes = () => ({ status: 0, headers: {}, body: "", writeHead(status, headers = {}) { this.status = status; this.headers = headers; }, end(body = "") { this.body = body; } });
+    for (const [index, name] of paths.entries()) {
+      const path = join(dir, name);
+      const body = `file-${index}`;
+      writeFileSync(path, body);
+      contents.set(path, body);
+    }
+    assert.equal(normalizeLocalPath(join(dir, "订单%201.html")), join(dir, "订单%201.html"));
+    assert.equal(normalizeLocalPath(`${join(dir, "进度.html")}#L12`), join(dir, "进度.html"));
+    assert.equal(normalizeLocalPath(new URL(`file://${encodeURI(join(dir, "样本#1.html")).replaceAll("#", "%23")}`).href), join(dir, "样本#1.html"));
+    for (const path of contents.keys()) {
+      const res = mockRes();
+      handleViewRequest({ method: "GET", url: `/plugins/finder-reveal/view?path=${encodeURIComponent(path)}`, headers: {} }, res, {
+        exists: (candidate) => contents.has(candidate),
+        stat: (candidate) => ({ isFile: () => true, size: contents.get(candidate)?.length ?? 0 }),
+        readFile: (candidate) => Buffer.from(contents.get(candidate) ?? "wrong-file"),
+      });
+      assert.equal(res.status, 200, path);
+      assert.equal(String(res.body), contents.get(path), path);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("resolveExistingTarget falls back to parent directory for reveal", () => {
@@ -1120,6 +1149,10 @@ test("auto-compact never fires while the composer holds an unsent draft", async 
   assert.equal(mod.composerHasDraft({ value: "写到一半的话" }), true);
   assert.equal(mod.composerHasDraft({ innerText: "\u200b" }), false);
   assert.equal(mod.composerHasDraft({ innerText: "富文本草稿" }), true);
+  assert.equal(mod.shouldSubmitComposerCommand({ connected: true, sameInput: true, sameSession: true, generationCurrent: true, attachmentsUnchanged: true, actualText: " /compact\n", expectedText: "/compact" }), true);
+  for (const change of [{ sameInput: false }, { sameSession: false }, { generationCurrent: false }, { attachmentsUnchanged: false }, { connected: false }, { actualText: "用户恢复的草稿" }]) {
+    assert.equal(mod.shouldSubmitComposerCommand({ connected: true, sameInput: true, sameSession: true, generationCurrent: true, attachmentsUnchanged: true, actualText: "/compact", expectedText: "/compact", ...change }), false);
+  }
 
   const ctrl = mod.createAutoCompactController({ sweetSpot: 65, resetPct: 60, cooldownMs: 90_000 });
   const base = { sessionId: "s1", pct: 70, autoEnabled: true, backendManaged: false, busy: false };

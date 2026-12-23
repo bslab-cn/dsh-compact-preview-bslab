@@ -105,59 +105,37 @@ export function isBlockedSensitivePath(targetPath) {
  * Handles `file://`, URL encoding, `~` home prefix, and line/column suffixes
  * such as `#L10-L20` or `:42:8`.
  */
-export function normalizeLocalPath(rawInput) {
-  if (typeof rawInput !== "string") return "";
-  if (rawInput.includes("\0")) return "";
-  let s = rawInput.trim();
-  if (!s) return "";
+export function normalizeLocalPath(rawInput, { exists = existsSync } = {}) {
+  if (typeof rawInput !== "string" || rawInput.includes("\0")) return "";
+  let source = rawInput.trim();
+  if (!source) return "";
+  if ((source.startsWith("<") && source.endsWith(">")) ||
+      (source.startsWith('"') && source.endsWith('"')) ||
+      (source.startsWith("'") && source.endsWith("'")) ||
+      (source.startsWith("`") && source.endsWith("`"))) source = source.slice(1, -1).trim();
 
-  // Strip surrounding quotes or angle brackets often present in Markdown/CLI text.
-  if (
-    (s.startsWith("<") && s.endsWith(">")) ||
-    (s.startsWith('"') && s.endsWith('"')) ||
-    (s.startsWith("'") && s.endsWith("'")) ||
-    (s.startsWith("`") && s.endsWith("`"))
-  ) {
-    s = s.slice(1, -1).trim();
-  }
-
-  // Strip fragment / query (#L12-L34, ?foo=bar) before decoding file:// URLs.
-  const hashIdx = s.indexOf("#");
-  if (hashIdx >= 0) s = s.slice(0, hashIdx);
-  const queryIdx = s.indexOf("?");
-  if (queryIdx >= 0) s = s.slice(0, queryIdx);
-
-  if (/^file:\/\//i.test(s)) {
+  // Prefer a real literal filename before interpreting editor line metadata.
+  const literalCandidate = source.startsWith("~/") ? resolve(homedir(), source.slice(2)) : source;
+  if (isAbsolute(literalCandidate) && exists(literalCandidate)) return resolve(literalCandidate);
+  // Only treat an explicit editor line anchor as metadata. #, ?, and encoded
+  // percent sequences elsewhere are valid filename characters.
+  source = source.replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/:(\d+)(?:[-–:]\d+)*$/, "");
+  let rawPath = source;
+  if (/^file:\/\//i.test(source)) {
     try {
-      s = fileURLToPath(s);
-    } catch {
-      try {
-        s = decodeURIComponent(s.replace(/^file:\/\//i, ""));
-      } catch {
-        return "";
-      }
-    }
-  } else {
-    try {
-      if (/%[0-9A-Fa-f]{2}/.test(s)) s = decodeURIComponent(s);
-    } catch {
-      // Keep original string if percent-decoding fails.
-    }
+      const url = new URL(source);
+      if (url.protocol !== "file:" || url.host && url.host !== "localhost") return "";
+      rawPath = fileURLToPath(url);
+    } catch { return ""; }
   }
-
-  if (s.includes("\0")) return "";
-
-  // Strip trailing :line or :line-end or :line:col (only when not a Windows drive prefix).
-  s = s.replace(/:(\d+)(?:[-–:]\d+)*$/, "").trim();
-
-  if (s === "~") {
-    s = homedir();
-  } else if (s.startsWith("~/")) {
-    s = resolve(homedir(), s.slice(2));
-  }
-
-  if (!s || !isAbsolute(s) || s.includes("\0")) return "";
-  return resolve(s);
+  const expand = (value) => value === "~" ? homedir() : value.startsWith("~/") ? resolve(homedir(), value.slice(2)) : value;
+  const literal = expand(rawPath);
+  if (isAbsolute(literal) && exists(literal)) return resolve(literal);
+  let decoded = literal;
+  try { if (/%[0-9a-f]{2}/i.test(literal)) decoded = decodeURIComponent(literal); } catch { return ""; }
+  decoded = expand(decoded);
+  if (!decoded || !isAbsolute(decoded) || decoded.includes("\0")) return "";
+  return resolve(decoded);
 }
 
 function tryResolveRealpath(targetPath, { exists, stat, lstat, realpath } = {}) {
@@ -424,7 +402,7 @@ export function handleViewRequest(
     return sendText(400, "请求地址无效");
   }
 
-  const normalized = normalizeLocalPath(parsedUrl.searchParams.get("path") || "");
+  const normalized = normalizeLocalPath(parsedUrl.searchParams.get("path") || "", { exists });
   if (!normalized) return sendText(400, "无效的本地路径");
   if (isBlockedSensitivePath(normalized)) return sendText(403, "拒绝访问敏感路径或凭据文件");
   const ext = extname(normalized).toLowerCase();
