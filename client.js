@@ -1209,6 +1209,24 @@ table[data-dfr-table="1"] code {
     }
 
     let composerSubmitGeneration = 0;
+    const composingInputs = new WeakSet();
+    const trackedCompositionInputs = new WeakSet();
+
+    function composerAttachmentSnapshot(inputEl) {
+      const scope = inputEl?.closest('form, [data-composer], [data-composer-card], [data-composer-dock], [class*="composer"], [class*="Composer"]');
+      if (!scope) return "";
+      const files = Array.from(scope.querySelectorAll('input[type="file"]')).flatMap((field) => Array.from(field.files ?? []).map((file) => `${file.name}:${file.size}:${file.lastModified}`));
+      const chips = Array.from(scope.querySelectorAll('[data-composer-attachment], [data-testid*="attachment"], [aria-label*="附件"], [aria-label*="attachment" i]'))
+        .map((node) => `${node.getAttribute("data-testid") || ""}:${node.getAttribute("aria-label") || ""}:${node.textContent || ""}:${node.querySelector("img")?.getAttribute("src") || ""}`);
+      return [...files, ...chips].join(";");
+    }
+
+    function trackComposerComposition(inputEl) {
+      if (trackedCompositionInputs.has(inputEl)) return;
+      trackedCompositionInputs.add(inputEl);
+      inputEl.addEventListener("compositionstart", () => composingInputs.add(inputEl));
+      inputEl.addEventListener("compositionend", () => composingInputs.delete(inputEl));
+    }
 
     function triggerComposerSubmit(inputEl) {
       const scope = inputEl.closest('[data-composer], [data-composer-card], [data-composer-dock], [data-testid*="composer"], form[class*="composer"], form[class*="Composer"], [class*="composer"], [class*="Composer"]');
@@ -1233,18 +1251,19 @@ table[data-dfr-table="1"] code {
     }
 
     /** Write into DSH's chat composer (supports both contenteditable rich editors and React 18 textareas). */
-    function sendToComposer(text, { autoSubmit = false } = {}) {
+    function sendToComposer(text, { autoSubmit = false, onSubmitted = null } = {}) {
       const inputEl = findComposerInput();
       if (!inputEl) {
         showToast("未找到底部聊天输入框");
         return false;
       }
       const composerScope = inputEl.closest('form, [data-composer], [data-composer-card], [data-composer-dock], [class*="composer"], [class*="Composer"]');
-      const hasAttachments = Array.from(composerScope?.querySelectorAll('input[type="file"]') ?? []).some((field) => (field.files?.length ?? 0) > 0);
+      const hasAttachments = composerAttachmentSnapshot(inputEl).length > 0;
       if (/^\/(?:compact|acompact|acp)$/.test(String(text).trim()) && (composerHasDraft(inputEl) || hasAttachments)) {
         showToast("输入框里有未发送的内容或附件，请先发送或清空再压缩");
         return false;
       }
+      trackComposerComposition(inputEl);
       inputEl.focus();
 
       if (inputEl instanceof HTMLTextAreaElement || inputEl instanceof HTMLInputElement) {
@@ -1277,20 +1296,22 @@ table[data-dfr-table="1"] code {
 
       if (autoSubmit) {
         const expectedText = String(text).replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
-        const attachmentSnapshot = Array.from(inputEl.closest('form, [data-composer], [data-composer-card], [data-composer-dock], [class*="composer"], [class*="Composer"]')?.querySelectorAll('input[type="file"]') ?? [])
-          .map((field) => Array.from(field.files ?? []).map((file) => `${file.name}:${file.size}:${file.lastModified}`).join("|")).join(";");
+        const attachmentSnapshot = composerAttachmentSnapshot(inputEl);
         const expectedSession = detectCurrentPageSessionId() || latestDockSessionId || "__default__";
         const generation = ++composerSubmitGeneration;
+        const composing = Boolean(inputEl.isComposing || inputEl.dataset?.composing === "true");
         requestAnimationFrame(() => setTimeout(() => {
-          if (generation !== composerSubmitGeneration) return;
+          if (generation !== composerSubmitGeneration) {
+            onSubmitted?.(false, "unmounted");
+            return;
+          }
           const liveInput = findComposerInput();
           const liveText = String(liveInput instanceof HTMLInputElement || liveInput instanceof HTMLTextAreaElement
             ? liveInput.value
             : liveInput?.innerText ?? liveInput?.textContent ?? "").replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
-          const liveAttachmentSnapshot = Array.from(inputEl.closest('form, [data-composer], [data-composer-card], [data-composer-dock], [class*="composer"], [class*="Composer"]')?.querySelectorAll('input[type="file"]') ?? [])
-            .map((field) => Array.from(field.files ?? []).map((file) => `${file.name}:${file.size}:${file.lastModified}`).join("|")).join(";");
+          const liveAttachmentSnapshot = composerAttachmentSnapshot(inputEl);
           const liveSession = detectCurrentPageSessionId() || latestDockSessionId || "__default__";
-          if (!shouldSubmitComposerCommand({
+          const requestStillValid = shouldSubmitComposerCommand({
             connected: inputEl.isConnected,
             sameInput: liveInput === inputEl,
             sameSession: liveSession === expectedSession,
@@ -1298,8 +1319,22 @@ table[data-dfr-table="1"] code {
             actualText: liveText,
             expectedText,
             attachmentsUnchanged: liveAttachmentSnapshot === attachmentSnapshot,
-          })) return;
-          triggerComposerSubmit(inputEl);
+          });
+          if (!requestStillValid || composing || composingInputs.has(inputEl) || inputEl.isComposing || inputEl.dataset?.composing === "true") {
+            onSubmitted?.(false, "composer-changed");
+            return;
+          }
+          const activated = triggerComposerSubmit(inputEl);
+          if (!activated) {
+            onSubmitted?.(false, "submit-unavailable");
+            return;
+          }
+          setTimeout(() => {
+            const currentValue = String(inputEl instanceof HTMLInputElement || inputEl instanceof HTMLTextAreaElement
+              ? inputEl.value : inputEl.innerText ?? inputEl.textContent ?? "").replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
+            const submitted = !inputEl.isConnected || currentValue !== expectedText;
+            onSubmitted?.(submitted, submitted ? "submitted" : "not-confirmed");
+          }, 250);
         }, 80));
       }
       return true;
@@ -2271,11 +2306,11 @@ table[data-dfr-table="1"] code {
                 : false,
             });
             if (shouldFire) {
-              if (sendToComposer("/compact", { autoSubmit: true })) {
-                showToast(`上下文已达 ${nextPct}%（甜点区阈值 ${AUTO_COMPACT_SWEET_SPOT}%），已自动触发 /compact 压缩`);
-              } else {
-                autoCtrlRef.current.unlock(curSid);
-              }
+              const accepted = sendToComposer("/compact", { autoSubmit: true, onSubmitted: (sent) => {
+                if (sent) showToast(`上下文已达 ${nextPct}%（甜点区阈值 ${AUTO_COMPACT_SWEET_SPOT}%），已提交 /compact 压缩`);
+                else autoCtrlRef.current?.unlock(curSid);
+              } });
+              if (!accepted) autoCtrlRef.current.unlock(curSid);
             }
           };
           tick();
@@ -2293,10 +2328,12 @@ table[data-dfr-table="1"] code {
             return;
           }
           const curSid = detectCurrentPageSessionId() || latestDockSessionId || "__default__";
-          if (sendToComposer("/compact", { autoSubmit: true })) {
-            autoCtrlRef.current?.markCompacted(curSid);
-            showToast("已发送 /compact 压缩上下文");
-          }
+          sendToComposer("/compact", { autoSubmit: true, onSubmitted: (sent) => {
+            if (sent) {
+              autoCtrlRef.current?.markCompacted(curSid);
+              showToast("已提交 /compact 压缩上下文");
+            }
+          } });
         };
 
         const onToggleAuto = () => {
@@ -4941,6 +4978,8 @@ table[data-dfr-table="1"] code {
 
     function apply(ctx) {
       if (typeof document === "undefined") return;
+      const runtimeKey = "__dshCompactPreviewClientHandoff";
+      const registry = window[runtimeKey] || (window[runtimeKey] = { owner: null, candidates: [] });
       const install = () => {
         let disposed = false;
         if (!document.getElementById(STYLE_ID)) {
@@ -5313,11 +5352,25 @@ table[data-dfr-table="1"] code {
         };
       };
 
-      if (ctx && typeof ctx.effect === "function") {
-        ctx.effect(install);
-      } else {
-        install();
-      }
+      const candidate = { alive: true, cleanup: null, install };
+      registry.candidates.push(candidate);
+      const activateNext = () => {
+        if (registry.owner) return;
+        const next = registry.candidates.find((item) => item.alive);
+        if (!next) return;
+        registry.owner = next;
+        next.cleanup = next.install();
+      };
+      const retire = () => {
+        candidate.alive = false;
+        registry.candidates = registry.candidates.filter((item) => item.alive);
+        if (registry.owner !== candidate) return;
+        try { candidate.cleanup?.(); } catch {}
+        registry.owner = null;
+        Promise.resolve().then(activateNext);
+      };
+      if (ctx && typeof ctx.effect === "function") ctx.effect(() => { activateNext(); return retire; });
+      else activateNext();
     }
 
     exports.apply = apply;

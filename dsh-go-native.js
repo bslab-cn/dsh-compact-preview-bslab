@@ -570,13 +570,17 @@ export function registerFinderRevealDshGoNative(
   }
 
   const guard = createActionGuard(nowFn);
-  let mounted = false;
+  let mountedBridge = null;
 
   ctx.inject(["dshGo"], (sub) => {
-    if (disposed || mounted) return;
+    if (disposed) return;
     const dshGo = sub?.get?.("dshGo") ?? sub?.dshGo;
-    if (!dshGo || typeof dshGo.panel !== "function") return;
-    mounted = true;
+    if (!dshGo || typeof dshGo.panel !== "function" || dshGo === mountedBridge) return;
+    while (cleanupHandles.length > 0) {
+      const off = cleanupHandles.pop();
+      try { if (typeof off === "function") off(); } catch {}
+    }
+    mountedBridge = dshGo;
 
     const track = (handle) => {
       if (typeof handle === "function") cleanupHandles.push(handle);
@@ -697,6 +701,34 @@ export function registerFinderRevealDshGoNative(
       }
     };
 
+    const resolveCompactCommand = () => {
+      const commandsService = ctx?.get?.("commands");
+      const declared = dshGo.availableCommands ?? dshGo.commandNames ?? dshGo.commands;
+      const names = new Set();
+      if (Array.isArray(declared)) {
+        for (const item of declared) {
+          const name = typeof item === "string" ? item : item?.name ?? item?.command;
+          if (typeof name === "string") names.add(name.trim());
+        }
+      } else if (declared && typeof declared.has === "function") {
+        for (const name of ["compact", "acompact", "acp"]) if (declared.has(name)) names.add(name);
+      }
+      if (names.size === 0) {
+        try {
+          for (const item of commandsService?.list?.() ?? []) {
+            const name = typeof item === "string" ? item : item?.name ?? item?.command;
+            if (typeof name === "string") names.add(name.trim().replace(/^\//, ""));
+          }
+        } catch {}
+      }
+      if (typeof dshGo.hasCommand === "function") {
+        for (const name of ["compact", "acompact", "acp"]) {
+          try { if (dshGo.hasCommand(name)) names.add(name); } catch {}
+        }
+      }
+      return ["compact", "acompact", "acp"].find((name) => names.has(name)) || "compact";
+    };
+
     const guardedCommandAction = (actionKey, commandName) => (rawScope, rawEvent) => {
       const scope = normalizeScope(rawScope);
       const event = normalizeEvent(rawEvent);
@@ -753,7 +785,7 @@ export function registerFinderRevealDshGoNative(
               },
             }),
           ),
-          compact: guardedCommandAction("live-compact", "acompact"),
+          compact: guardedCommandAction("live-compact", resolveCompactCommand()),
           title: guardedCommandAction("live-title", "title"),
         },
       }),
@@ -767,7 +799,7 @@ export function registerFinderRevealDshGoNative(
           (payload, locale) => buildToolsPanelData(payload, config, locale),
         ),
         actions: {
-          "run-compact": guardedCommandAction("tools-compact", "acompact"),
+          "run-compact": guardedCommandAction("tools-compact", resolveCompactCommand()),
           "run-title": guardedCommandAction("tools-title", "title"),
           "run-plan": guardedCommandAction("tools-plan", "plan"),
           "run-goal": guardedCommandAction("tools-goal", "goal"),

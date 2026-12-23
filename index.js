@@ -2377,6 +2377,9 @@ export function readAutoPinnedSessionsState(storeFile = DEFAULT_AUTO_PINNED_SESS
           reason: String(meta.reason || "turn_end"),
           pinnedAt: String(meta.pinnedAt || ""),
           updatedAt: String(meta.updatedAt || meta.pinnedAt || ""),
+          pendingCallIds: Array.isArray(meta.pendingCallIds) ? meta.pendingCallIds.map(String) : [],
+          pendingApprovalIds: Array.isArray(meta.pendingApprovalIds) ? meta.pendingApprovalIds.map(String) : [],
+          pendingUnpin: Boolean(meta.pendingUnpin),
         };
       }
     }
@@ -2396,6 +2399,9 @@ export function writeAutoPinnedSessionsState(state, storeFile = DEFAULT_AUTO_PIN
       reason: String(meta.reason || "turn_end"),
       pinnedAt: String(meta.pinnedAt || ""),
       updatedAt: String(meta.updatedAt || new Date().toISOString()),
+      pendingCallIds: Array.isArray(meta.pendingCallIds) ? meta.pendingCallIds.map(String) : [],
+      pendingApprovalIds: Array.isArray(meta.pendingApprovalIds) ? meta.pendingApprovalIds.map(String) : [],
+      pendingUnpin: Boolean(meta.pendingUnpin),
     };
   }
   const payload = {
@@ -2455,6 +2461,17 @@ export function createSessionAutoPinController({
   let state = readAutoPinnedSessionsState(storeFile, defaultEnabled);
   let queue = Promise.resolve();
   const inFlightSidCounts = new Map();
+  const pendingCalls = new Map();
+  const pendingApprovals = new Map();
+  let fallbackCallSeq = 0;
+  const pendingFor = (map, sid) => map.get(sid) || new Set();
+  const hasPending = (sid) => {
+    const entry = state.entries[sid];
+    return pendingFor(pendingCalls, sid).size > 0
+      || pendingFor(pendingApprovals, sid).size > 0
+      || (entry?.pendingCallIds?.length ?? 0) > 0
+      || (entry?.pendingApprovalIds?.length ?? 0) > 0;
+  };
 
   const retainSid = (sid) => {
     if (!sid) return;
@@ -2525,7 +2542,7 @@ export function createSessionAutoPinController({
     };
   };
 
-  const markNeedsAttention = (sessionId, reason = "turn_end") => {
+  const markNeedsAttention = (sessionId, reason = "turn_end", callId = "") => {
     const sid = String(sessionId || "").trim();
     if (!sid) return Promise.resolve({ ok: false, skipped: "empty" });
     return enqueue(async () => {
@@ -2567,9 +2584,16 @@ export function createSessionAutoPinController({
         return { ok: false, skipped: "pin_failed" };
       }
 
+      const effectiveReason = pendingFor(pendingApprovals, sid).size || (prev?.pendingApprovalIds?.length ?? 0) > 0
+        ? "approval"
+        : pendingFor(pendingCalls, sid).size || (prev?.pendingCallIds?.length ?? 0) > 0
+          ? "question"
+          : String(reason || "turn_end");
       state.entries[sid] = {
         autoPinned: true,
-        reason: String(reason || "turn_end"),
+        reason: effectiveReason,
+        pendingCallIds: [...pendingFor(pendingCalls, sid)],
+        pendingApprovalIds: [...pendingFor(pendingApprovals, sid)],
         pinnedAt: prev?.pinnedAt || nowIso,
         updatedAt: nowIso,
       };
@@ -2585,6 +2609,7 @@ export function createSessionAutoPinController({
     return enqueue(async () => {
       const prev = state.entries[sid];
       if (!prev) return { ok: false, skipped: "not_tracked" };
+      if (hasPending(sid)) return { ok: false, skipped: "pending_calls" };
       if (onlyIfReason && prev.reason !== onlyIfReason) {
         return { ok: false, skipped: "reason_mismatch" };
       }
@@ -2594,9 +2619,6 @@ export function createSessionAutoPinController({
           return { ok: false, skipped: "reason_mismatch" };
         }
       }
-
-      delete state.entries[sid];
-      persistAndNotify();
 
       let unpinned = false;
       const registry = typeof getWorkspaceRegistry === "function" ? getWorkspaceRegistry() : null;
@@ -2608,13 +2630,15 @@ export function createSessionAutoPinController({
             await registry.unpinSession(sid);
             unpinned = true;
           } catch (err) {
-            writePluginLog("auto-pin unpinSession failed", {
-              sessionId: sid,
-              error: err instanceof Error ? err.message : String(err),
-            });
+            state.entries[sid] = { ...prev, pendingUnpin: true, updatedAt: new Date().toISOString() };
+            persistAndNotify();
+            writePluginLog("auto-pin unpinSession failed", { sessionId: sid, error: err instanceof Error ? err.message : String(err) });
+            return { ok: false, sessionId: sid, unpinned: false, skipped: "unpin_failed" };
           }
         }
       }
+      delete state.entries[sid];
+      persistAndNotify();
       writePluginLog("auto-pin cleared attention", { sessionId: sid, wasAutoPinned: prev.autoPinned, unpinned });
       return { ok: true, sessionId: sid, unpinned };
     }, sid);
@@ -2634,20 +2658,24 @@ export function createSessionAutoPinController({
       const pinnedNow = hasPinnedProp ? readRegistryIdSet(registry, "pinnedSessionIds") : new Set();
       const allSids = Object.keys(state.entries);
       let unpinnedCount = 0;
+      let clearedCount = 0;
       for (const sid of allSids) {
         const meta = state.entries[sid];
-        delete state.entries[sid];
-        if (meta?.autoPinned && registry && typeof registry.unpinSession === "function") {
-          if (!hasPinnedProp || pinnedNow.has(sid)) {
-            try {
-              await registry.unpinSession(sid);
-              unpinnedCount += 1;
-            } catch {}
+        if (hasPending(sid)) continue;
+        if (meta?.autoPinned && registry && typeof registry.unpinSession === "function" && (!hasPinnedProp || pinnedNow.has(sid))) {
+          try {
+            await registry.unpinSession(sid);
+            unpinnedCount += 1;
+          } catch {
+            state.entries[sid] = { ...meta, pendingUnpin: true, updatedAt: new Date().toISOString() };
+            continue;
           }
         }
+        delete state.entries[sid];
+        clearedCount += 1;
       }
       if (allSids.length > 0) persistAndNotify();
-      return { ok: true, clearedCount: allSids.length, unpinnedCount };
+      return { ok: clearedCount === allSids.length, clearedCount, remainingCount: allSids.length - clearedCount, unpinnedCount };
     });
 
   const setEnabled = (nextEnabled) =>
@@ -2656,6 +2684,27 @@ export function createSessionAutoPinController({
       persistAndNotify();
       return getSnapshot();
     });
+
+  const finishPending = (sid, kind, callId) => {
+    const map = kind === "approval" ? pendingApprovals : pendingCalls;
+    const calls = pendingFor(map, sid);
+    calls.delete(String(callId));
+    if (!calls.size) map.delete(sid);
+    return enqueue(async () => {
+      const entry = state.entries[sid];
+      if (!entry) return { ok: false, skipped: "not_tracked" };
+      entry.pendingCallIds = [...pendingFor(pendingCalls, sid)];
+      entry.pendingApprovalIds = [...pendingFor(pendingApprovals, sid)];
+      if (entry.pendingApprovalIds.length) entry.reason = "approval";
+      else if (entry.pendingCallIds.length) entry.reason = "question";
+      entry.updatedAt = new Date().toISOString();
+      persistAndNotify();
+      return { ok: true };
+    }, sid).then(async (result) => {
+      if (!hasPending(sid)) return clearAttention(sid, { onlyIfReasons: new Set(["question", "approval"]) });
+      return result;
+    });
+  };
 
   const attachEvents = (ctx) => {
     const disposers = [];
@@ -2678,12 +2727,32 @@ export function createSessionAutoPinController({
       if (type === "tool/call") {
         const toolName = String(event?.data?.name ?? event?.data?.toolName ?? event?.name ?? "").trim();
         if (QUESTION_TOOL_RE.test(toolName)) {
-          void markNeedsAttention(sid, "question");
+          const callId = String(event?.data?.callId ?? event?.callId ?? event?.data?.id ?? event?.id ?? `question-${++fallbackCallSeq}`);
+          const calls = pendingFor(pendingCalls, sid);
+          calls.add(callId);
+          pendingCalls.set(sid, calls);
+          void markNeedsAttention(sid, "question", callId);
         }
         return;
       }
       if (type === "tool/result") {
-        void clearAttention(sid, { onlyIfReason: "question" });
+        const callId = String(event?.data?.callId ?? event?.callId ?? event?.data?.id ?? event?.id ?? "");
+        const calls = pendingFor(pendingCalls, sid);
+        if (callId) calls.delete(callId);
+        else {
+          for (const pendingId of calls) if (pendingId.startsWith("question-")) calls.delete(pendingId);
+        }
+        if (!calls.size) pendingCalls.delete(sid);
+        void enqueue(() => {
+          const entry = state.entries[sid];
+          if (!entry) return;
+          entry.pendingCallIds = [...pendingFor(pendingCalls, sid)];
+          entry.pendingApprovalIds = [...pendingFor(pendingApprovals, sid)];
+          persistAndNotify();
+        }, sid).then(() => {
+          if (!hasPending(sid)) return clearAttention(sid, { onlyIfReason: "question" });
+          return undefined;
+        }).catch(() => {});
         return;
       }
       if (type === "turn/end") {
@@ -2699,18 +2768,29 @@ export function createSessionAutoPinController({
     const offApproval = ctx.on("approval/request", (request, next) => {
       if (detached) return typeof next === "function" ? next() : undefined;
       const sid = String(request?.agent?.session?.id ?? request?.sessionId ?? "").trim();
+      const callId = String(request?.callId ?? request?.id ?? request?.requestId ?? `approval-${++fallbackCallSeq}`);
       if (sid) {
-        void markNeedsAttention(sid, "approval");
+        const calls = pendingFor(pendingApprovals, sid);
+        calls.add(callId);
+        pendingApprovals.set(sid, calls);
+        void markNeedsAttention(sid, "approval", callId);
       }
-      const res = typeof next === "function" ? next() : undefined;
-      if (sid && res && typeof res.finally === "function") {
-        res.finally(() => {
-          if (!detached) {
-            void clearAttention(sid, { onlyIfReason: "approval" });
-          }
-        });
+      let result;
+      try {
+        result = typeof next === "function" ? next() : undefined;
+      } catch (err) {
+        if (sid) void finishPending(sid, "approval", callId);
+        throw err;
       }
-      return res;
+      if (sid && result && typeof result.then === "function") {
+        Promise.resolve(result).then(
+          () => finishPending(sid, "approval", callId),
+          () => finishPending(sid, "approval", callId),
+        ).catch(() => {});
+      } else if (sid) {
+        void finishPending(sid, "approval", callId);
+      }
+      return result;
     });
     if (typeof offApproval === "function") disposers.push(offApproval);
 
@@ -2917,8 +2997,6 @@ function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspa
     writePluginLog("webServer routes skipped: connection admission service unavailable");
     return false;
   }
-  if (globalThis.__DSH_FINDER_ROUTES_MOUNTED__) return true;
-  globalThis.__DSH_FINDER_ROUTES_MOUNTED__ = true;
   const routes = [
     { kind: "exact", path: "/plugins/finder-reveal/open", handler: guardDshRouteHandler(connection, (req, res) => void handleOpenRequest(req, res)) },
     { kind: "exact", path: "/plugins/finder-reveal/view", handler: guardDshRouteHandler(connection, (req, res) => handleViewRequest(req, res)) },
@@ -2953,23 +3031,42 @@ function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspa
         ]
       : []),
   ];
-  const registerAll = () => {
-    const disposers = routes.map((route) => webServer.register(route));
-    return () => {
-      globalThis.__DSH_FINDER_ROUTES_MOUNTED__ = false;
-      for (const d of disposers) {
-        try {
-          if (typeof d === "function") d();
-          else d?.dispose?.();
-        } catch {}
-      }
-    };
+  const handoffKey = Symbol.for("dsh.finder-route-handoff");
+  const manager = globalThis[handoffKey] || (globalThis[handoffKey] = { owner: null, candidates: [] });
+  const candidate = {
+    alive: true,
+    cleanup: null,
+    install: () => {
+      const disposers = routes.map((route) => webServer.register(route));
+      return () => {
+        for (const disposer of disposers) {
+          try { if (typeof disposer === "function") disposer(); else disposer?.dispose?.(); } catch {}
+        }
+      };
+    },
   };
-  if (typeof scope?.effect === "function") {
-    scope.effect(registerAll);
-  } else {
-    registerAll();
-  }
+  const activateNext = () => {
+    if (manager.owner) return;
+    const next = manager.candidates.find((item) => item.alive);
+    if (!next) return;
+    manager.owner = next;
+    next.cleanup = next.install();
+  };
+  manager.candidates.push(candidate);
+  const retire = () => {
+    candidate.alive = false;
+    manager.candidates = manager.candidates.filter((item) => item.alive);
+    if (manager.owner !== candidate) return;
+    try { candidate.cleanup?.(); } catch {}
+    manager.owner = null;
+    Promise.resolve().then(activateNext);
+  };
+  const registerCandidate = () => {
+    activateNext();
+    return retire;
+  };
+  if (typeof scope?.effect === "function") scope.effect(registerCandidate);
+  else registerCandidate();
   writePluginLog("webServer exact routes registered with DSH connection admission gate", { paths: routes.map((r) => r.path) });
   return true;
 }
@@ -3113,7 +3210,15 @@ export function apply(ctx, config = {}) {
 
   // Register /title command (works on both Desktop and DSH Go mobile).
   const commandsSvc = safeCtxGet(ctx, "commands");
-  if (commandsSvc && typeof commandsSvc.register === "function") {
+  const titleOwnerSymbol = Symbol.for("dsh.compact-preview.title-command-owner");
+  const titleOwnerToken = {};
+  const titleAlreadyRegistered = Boolean(commandsSvc?.[titleOwnerSymbol]) || (() => {
+    try {
+      const listed = commandsSvc?.list?.();
+      return Array.isArray(listed) && listed.some((command) => String(command?.name || command?.id || "").replace(/^\//, "") === "title");
+    } catch { return false; }
+  })();
+  if (commandsSvc && typeof commandsSvc.register === "function" && !titleAlreadyRegistered) {
     try {
       const disposeCmd = commandsSvc.register({
         name: "title",
@@ -3149,8 +3254,10 @@ export function apply(ctx, config = {}) {
           return ok(`已根据本线程中心思想更新标题为：**${topic}**`);
         },
       });
+      commandsSvc[titleOwnerSymbol] = titleOwnerToken;
       if (typeof ctx.effect === "function") {
         ctx.effect(() => () => {
+          if (commandsSvc[titleOwnerSymbol] === titleOwnerToken) delete commandsSvc[titleOwnerSymbol];
           if (typeof disposeCmd === "function") disposeCmd();
           else disposeCmd?.dispose?.();
         });

@@ -2215,3 +2215,73 @@ test("client installSessionAutoPinBadgeController 点开/切离已完成自动�
 
   ctrl.dispose();
 });
+
+test("待回复与审批按 callId 集合清理，失败审批被捕获且取消置顶失败可重试", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const tmp = mkdtempSync(join(tmpdir(), "dfr-pending-callids-"));
+  const storeFile = join(tmp, "pins.json");
+  const pinned = new Set();
+  let failUnpin = false;
+  const registry = {
+    list: () => [{ id: "w", sessionIds: ["s"] }],
+    get pinnedSessionIds() { return [...pinned]; },
+    pinSession: async (sid) => pinned.add(sid),
+    unpinSession: async (sid) => { if (failUnpin) { failUnpin = false; throw new Error("temporary"); } pinned.delete(sid); },
+  };
+  const listeners = new Map();
+  const ctx = { on(name, fn) { listeners.set(name, fn); return () => listeners.delete(name); } };
+  const ctrl = createSessionAutoPinController({ getWorkspaceRegistry: () => registry, storeFile });
+  ctrl.attachEvents(ctx);
+  const emit = (event) => listeners.get("session/event")({ id: "s" }, event);
+  const wait = () => new Promise((resolve) => setTimeout(resolve, 20));
+  try {
+    emit({ type: "tool/call", data: { name: "ask_user_question", callId: "q1" } });
+    emit({ type: "tool/call", data: { name: "ask_user_question", callId: "q2" } });
+    await wait();
+    emit({ type: "tool/result", data: { name: "ask_user_question" } });
+    await wait();
+    assert.deepEqual(ctrl.getSnapshot().items.s.pendingCallIds, ["q1", "q2"]);
+    emit({ type: "tool/result", data: { callId: "q1" } });
+    await wait();
+    assert.equal(ctrl.getSnapshot().items.s.reason, "question");
+    assert.deepEqual(ctrl.getSnapshot().items.s.pendingCallIds, ["q2"]);
+    emit({ type: "turn/end", reason: { kind: "completed" } });
+    await wait();
+    assert.equal(ctrl.getSnapshot().items.s.reason, "question");
+    emit({ type: "tool/result", data: { callId: "q2" } });
+    await wait();
+    assert.equal(ctrl.getSnapshot().items.s, undefined);
+
+    let resolveOne, rejectTwo;
+    const approval = listeners.get("approval/request");
+    const one = approval({ id: "a1", sessionId: "s" }, () => new Promise((resolve) => { resolveOne = resolve; }));
+    const two = approval({ id: "a2", sessionId: "s" }, () => new Promise((_resolve, reject) => { rejectTwo = reject; }));
+    await wait();
+    resolveOne("ok");
+    await one;
+    await wait();
+    assert.deepEqual(ctrl.getSnapshot().items.s.pendingApprovalIds, ["a2"]);
+    rejectTwo(new Error("denied"));
+    await assert.rejects(two, /denied/);
+    await wait();
+    assert.equal(ctrl.getSnapshot().items.s, undefined);
+
+    approval({ id: "sync", sessionId: "s" }, () => "done");
+    await wait();
+    assert.equal(ctrl.getSnapshot().items.s, undefined);
+    assert.throws(() => approval({ id: "throw", sessionId: "s" }, () => { throw new Error("sync failure"); }), /sync failure/);
+    await wait();
+    assert.equal(ctrl.getSnapshot().items.s, undefined);
+
+    await ctrl.markNeedsAttention("s", "turn_end");
+    failUnpin = true;
+    const failed = await ctrl.markViewed("s");
+    assert.equal(failed.ok, false);
+    assert.equal(failed.skipped, "unpin_failed");
+    assert.equal(ctrl.getSnapshot().items.s.pendingUnpin, true);
+    const retried = await ctrl.markViewed("s");
+    assert.equal(retried.ok, true);
+    assert.equal(pinned.has("s"), false);
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+});

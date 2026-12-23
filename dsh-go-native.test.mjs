@@ -9,7 +9,7 @@ import {
   buildToolsPanelData,
 } from "./dsh-go-native.js";
 
-function createFakeBridgeCtx({ withDshGo = true, sessions = new Map() } = {}) {
+function createFakeBridgeCtx({ withDshGo = true, sessions = new Map(), commandNames, commandList = [] } = {}) {
   const panels = new Map();
   const strips = new Map();
   const handlers = new Map();
@@ -19,6 +19,7 @@ function createFakeBridgeCtx({ withDshGo = true, sessions = new Map() } = {}) {
   const dshGo = {
     v: 1,
     bridge: "test",
+    ...(commandNames ? { commandNames } : {}),
     panel(id, def) {
       panels.set(id, def);
       return () => panels.delete(id);
@@ -36,6 +37,7 @@ function createFakeBridgeCtx({ withDshGo = true, sessions = new Map() } = {}) {
   const ctx = {
     get(name) {
       if (name === "sessions") return sessions;
+      if (name === "commands") return { list: () => commandList };
       if (name === "dshGo" && withDshGo) return dshGo;
       return null;
     },
@@ -150,7 +152,7 @@ test("dsh-finder-reveal registers native strip, panels, data stream, and actions
   const refreshResult = await livePanel.actions.refresh({ sessionId: "sess-live-1" }, { locale: "zh-CN" });
   assert.equal(refreshResult.toast, "进度已刷新");
   assert.ok(refreshResult.patch && typeof refreshResult.patch === "object");
-  assert.deepEqual(livePanel.actions.compact(), { command: "acompact" });
+  assert.deepEqual(livePanel.actions.compact(), { command: "compact" });
   assert.deepEqual(livePanel.actions.title(), { command: "title" });
 
   const toolsPanel = host.panels.get("tools-panel");
@@ -279,7 +281,7 @@ test("dsh-finder-reveal guards command actions and async refresh against rapid t
 
   // Command action: first tap emits command, rapid second tap or same requestId is blocked with toast
   const c1 = livePanel.actions.compact({ sessionId: "s1" }, { locale: "zh-CN", requestId: "req-cmp-1" });
-  assert.deepEqual(c1, { command: "acompact" });
+  assert.deepEqual(c1, { command: "compact" });
 
   const cReplay = livePanel.actions.compact({ sessionId: "s1" }, { locale: "zh-CN", requestId: "req-cmp-1" });
   assert.equal(cReplay.command, undefined);
@@ -292,11 +294,11 @@ test("dsh-finder-reveal guards command actions and async refresh against rapid t
 
   // Different sessionId is isolated; after cooldown s1 recovers too
   const cOtherSession = livePanel.actions.compact({ sessionId: "s2" }, { locale: "zh-CN", requestId: "req-cmp-3" });
-  assert.deepEqual(cOtherSession, { command: "acompact" });
+  assert.deepEqual(cOtherSession, { command: "compact" });
 
   now += 2_000;
   const cAfterCooldown = livePanel.actions.compact({ sessionId: "s1" }, { locale: "zh-CN", requestId: "req-cmp-4" });
-  assert.deepEqual(cAfterCooldown, { command: "acompact" });
+  assert.deepEqual(cAfterCooldown, { command: "compact" });
 
   // Same protection on tools-panel run-plan
   assert.deepEqual(toolsPanel.actions["run-plan"]({}, { requestId: "p1" }), { command: "plan" });
@@ -316,4 +318,45 @@ test("dsh-finder-reveal guards command actions and async refresh against rapid t
   const rErr = await livePanel.actions.refresh({ sessionId: "s1" }, { locale: "zh-CN" });
   assert.equal(rErr.toast, "进度已刷新"); // readPayload catches and returns null fallback safely
   host.dispose();
+});
+
+
+test("DSH Go 优先原生 compact 并回退到已声明的压缩命令", () => {
+  for (const [declared, expected] of [[ ["compact", "acompact"], "compact" ], [ ["acompact", "acp"], "acompact" ], [ ["acp"], "acp" ], [undefined, "compact"]]) {
+    const host = createFakeBridgeCtx({ commandNames: declared, commandList: declared ? [] : [{ name: "compact" }] });
+    apply(host.ctx, {});
+    assert.deepEqual(host.panels.get("live-panel").actions.compact(), { command: expected });
+    host.dispose();
+  }
+});
+
+test("DSH Go bridge replacement detaches old registrations before mounting the new bridge", () => {
+  let injected;
+  let disposeEffect;
+  const ctx = {
+    get: () => null,
+    inject: (_deps, callback) => { injected = callback; },
+    effect: (fn) => { disposeEffect = fn; },
+  };
+  const createBridge = () => {
+    const panels = new Map();
+    const strips = new Map();
+    const handlers = new Map();
+    return {
+      panels, strips, handlers,
+      panel(id, value) { panels.set(id, value); return () => panels.delete(id); },
+      strip(id, value) { strips.set(id, value); return () => strips.delete(id); },
+      on(id, fn) { handlers.set(id, fn); return () => handlers.delete(id); },
+    };
+  };
+  const first = createBridge();
+  const second = createBridge();
+  registerFinderRevealDshGoNative(ctx, {});
+  injected({ get: () => first });
+  assert.ok(first.panels.size > 0);
+  injected({ get: () => second });
+  assert.equal(first.panels.size, 0);
+  assert.ok(second.panels.size > 0);
+  disposeEffect()();
+  assert.equal(second.panels.size, 0);
 });
