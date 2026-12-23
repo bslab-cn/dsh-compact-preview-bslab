@@ -265,6 +265,24 @@ test("handleZipRequest never overwrites an existing zip next to the source", asy
   }
 });
 
+test("宿主已有 /title 时仍独立注册并清理 /pin 与 /autopin", () => {
+  const entries = new Map([["title", { name: "title", source: "host" }]]);
+  const cleanups = [];
+  const ctx = {
+    commands: {
+      list: () => [...entries.values()],
+      register(def) { entries.set(def.name, def); return () => entries.delete(def.name); }
+    },
+    effect(fn) { const off = fn(); if (typeof off === "function") cleanups.push(off); },
+    get: (key) => key === "commands" ? ctx.commands : undefined
+  };
+  apply(ctx, { autoPinOnReply: false });
+  assert.equal(entries.get("title").source, "host", "宿主原有 title 不应被替换");
+  assert.ok(entries.has("pin"));
+  assert.ok(entries.has("autopin"));
+  for (const cleanup of cleanups) cleanup();
+});
+
 test("cleanGeneratedTitle and fallbackSummarizeTitle distill core topic without filler", () => {
   assert.equal(cleanGeneratedTitle("标题：「DSH 表格零横滑改造」。"), "DSH 表格零横滑改造");
   assert.equal(

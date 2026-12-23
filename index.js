@@ -3032,7 +3032,9 @@ function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspa
       : []),
   ];
   const handoffKey = Symbol.for("dsh.finder-route-handoff");
-  const manager = globalThis[handoffKey] || (globalThis[handoffKey] = { owner: null, candidates: [] });
+  const managers = globalThis[handoffKey] instanceof WeakMap ? globalThis[handoffKey] : (globalThis[handoffKey] = new WeakMap());
+  const manager = managers.get(webServer) || { owner: null, candidates: [] };
+  managers.set(webServer, manager);
   const candidate = {
     alive: true,
     cleanup: null,
@@ -3218,7 +3220,8 @@ export function apply(ctx, config = {}) {
       return Array.isArray(listed) && listed.some((command) => String(command?.name || command?.id || "").replace(/^\//, "") === "title");
     } catch { return false; }
   })();
-  if (commandsSvc && typeof commandsSvc.register === "function" && !titleAlreadyRegistered) {
+  if (commandsSvc && typeof commandsSvc.register === "function") {
+    if (!titleAlreadyRegistered) {
     try {
       const disposeCmd = commandsSvc.register({
         name: "title",
@@ -3263,6 +3266,7 @@ export function apply(ctx, config = {}) {
         });
       }
     } catch {}
+    }
 
     // Register /pin command for one-click pinning of the current project workspace (Desktop + Mobile DSH Go).
     try {
