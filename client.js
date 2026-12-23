@@ -1259,7 +1259,21 @@ table[data-dfr-table="1"] code {
       }
 
       if (autoSubmit) {
-        requestAnimationFrame(() => setTimeout(() => triggerComposerSubmit(inputEl), 80));
+        const submittedText = inputEl instanceof HTMLInputElement || inputEl instanceof HTMLTextAreaElement
+          ? inputEl.value
+          : String(inputEl.innerText ?? inputEl.textContent ?? "");
+        const attachmentSnapshot = Array.from(inputEl.closest('form, [data-composer], [class*="composer"], [class*="Composer"]')?.querySelectorAll('input[type="file"]') ?? [])
+          .map((field) => Array.from(field.files ?? []).map((file) => `${file.name}:${file.size}:${file.lastModified}`).join("|")).join(";");
+        requestAnimationFrame(() => setTimeout(() => {
+          const liveInput = findComposerInput();
+          const liveText = liveInput instanceof HTMLInputElement || liveInput instanceof HTMLTextAreaElement
+            ? liveInput.value
+            : String(liveInput?.innerText ?? liveInput?.textContent ?? "");
+          const liveAttachmentSnapshot = Array.from(inputEl.closest('form, [data-composer], [class*="composer"], [class*="Composer"]')?.querySelectorAll('input[type="file"]') ?? [])
+            .map((field) => Array.from(field.files ?? []).map((file) => `${file.name}:${file.size}:${file.lastModified}`).join("|")).join(";");
+          if (!inputEl.isConnected || liveInput !== inputEl || liveText !== submittedText || liveAttachmentSnapshot !== attachmentSnapshot) return;
+          triggerComposerSubmit(inputEl);
+        }, 80));
       }
       return true;
     }
