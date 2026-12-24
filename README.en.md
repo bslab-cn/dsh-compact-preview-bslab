@@ -1,8 +1,8 @@
-# BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.0)
+# BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.4)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
-> *Renamed from `dsh-finder-reveal` to `dsh-compact-preview-bslab` as part of the BSLab DSH plugin suite; internal protocols and settings remain 100% compatible.*
+> **v1.3.4 Highlights**: Merges the Banana Canvas open entry into the unified image context menu without conflicting inside the canvas, and refreshes bilingual documentation and marketplace metadata.
 >
 > **All-in-one Workspace, Sidebar, Preview & Auto-Compact Power-Pack for DeepSeek Harness (DSH) & DSH Go** — zero core patches, survives official upgrades.
 
@@ -45,6 +45,20 @@ Restart DSH Desktop once after installation.
 ```bash
 npm test
 ```
+
+## Changelog
+
+### v1.3.4
+- Merged the Banana Canvas open entry into the unified image context menu while excluding right-click conflicts inside the canvas.
+- Refreshed bilingual documentation, marketplace description, search keywords, and dual icon metadata.
+
+### v1.3.3
+- Handed off preview commands and route groups per host with verified bidirectional unload.
+- Fixed compact confirmation and mixed-install service handoff while protecting composer input and attachments.
+- Refined 3D mesh inspection against built instances and rejected invalid entities.
+
+### v1.3.2
+- Updated default worker model candidates with backward compatibility, unified native `/compact` forwarding, protected composer drafts during auto-compact, and prevented ZIP exports from overwriting existing archives.
 
 ## License
 

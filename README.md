@@ -1,10 +1,8 @@
-# BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.2)
+# BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.4)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
-> **v1.3.2 更新亮点**：默认工作模型候选与回退值升级为 **Gemini Helium**（保留 Hydrogen 向下兼容）；压缩统一走 DSH 原生 `/compact` 并修正 `/acompact` 转发接口；修复自动压缩不再吞掉输入框草稿，打包 ZIP 不再覆盖同名旧包。
->
-> *原包名 `dsh-finder-reveal` 全新升级更名为 `dsh-compact-preview-bslab`（BSLab 系列插件）；内部协议与配置 100% 向下兼容。*
+> **v1.3.4 更新亮点**：将 Banana 画布打开入口融入统一图片右键菜单并排除画布内右键冲突；同步翻新中英文说明书与插件市场检索元数据。
 >
 > **DeepSeek Harness (DSH) & DSH Go 桌面效率与侧栏增强全家桶** — 侧栏项目置顶与 AI 完工自动置顶、实时施工进度直播、65% 智能自动压缩、热重载 HTML 纠错画布、零依赖 3D（STL/3MF）流形预览、Finder 访达与 ZIP 转发、宽表卡片与手机端原生联动。零核心侵入，官方升级不丢失。
 >
@@ -57,7 +55,7 @@
 - **右键 Codex 风格快捷菜单**：右键点击对话中的 `file://` 链接、媒体产物或路径文字，可一键执行：内置预览/播放、**在 Finder 中显示**（`open -R`，原文件已移走时自动回退定位上级目录）、用系统默认应用打开、**一键打包 ZIP 转发**（`ditto --sequesterRsrc --keepParent`，保护中文文件名与资源分支）、复制完整路径；右键普通聊天文字完全不拦截；
 - **全品类媒体左键内置预览**：左键 `.html` / `.svg` / `.mp4` / `.mov` / `.webm` / `.mp3` / `.wav` / `.m4a` 直接弹窗预览播放（后端完整支持 HTTP `Range 206` 分片拖动进度条，音视频支持 `0.75x–2.0x` 倍速与 `Esc` 快捷关闭）；
 - **16 类办公文档左键直开**：左键点击 `.doc` / `.docx` / `.xls` / `.xlsx` / `.xlsm` / `.ppt` / `.pptx` / `.pdf` / `.pages` / `.numbers` / `.key` / `.rtf` / `.wps` / `.odt` / `.ods` / `.odp` 直接用系统对应应用打开，精准提取路径，彻底杜绝误开所在文件夹；
-- **工作台文件拦截协作主权**：自动声明 `window.__dshWorkspaceFileHandlerOwner = "dsh-finder-reveal"`，与 `dsh-agy-link` 专属卡片容器安全避让，避免重复弹窗。
+- **工作台文件拦截协作主权**：自动声明 `window.__dshWorkspaceFileHandlerOwner = "dsh-finder-reveal"`（保持向下兼容标识），与 `dsh-agy-link` 专属卡片容器安全避让，避免重复弹窗。
 
 ### 6. Markdown 表格零横滑 & 宽表纵向卡片
 - 对话中所有 Markdown 表格自动按容器宽度折行（包括长文件路径与行内代码），彻底告别横向滚动条；
@@ -93,7 +91,7 @@ dsh plugin add github:bslab-cn/dsh-compact-preview-bslab
 ```yaml
 - insert:
     - id: finder-reveal
-      name: "dsh-finder-reveal"
+      name: "dsh-compact-preview-bslab"
       config:
         enabled: true
         autoTitle: true          # 是否自动提炼线程标题（默认 true）
@@ -119,6 +117,21 @@ npm test
 - **最小权限预览白名单与沙箱隔离**：`/view` 与 `/mesh-inspect` 仅放行白名单媒体/网页/3D 网格扩展名，不对外暴露任意源码、文本或密钥文件读取；预览 `iframe` 已移除同源权限并强校验 `postMessage` 来源，SVG 预览附带严格 CSP 沙箱，彻底杜绝同源 XSS。
 
 ---
+
+## 更新日志
+
+### v1.3.4
+- 将 Banana 画布打开入口融合进图片统一右键菜单，并排除画布内部右键冲突。
+- 翻新中英文说明书，完善插件市场双语简介、检索热词与图标双写元数据。
+
+### v1.3.3
+- 按宿主交接预览命令与路由分组，并验证双向卸载安全性。
+- 修复压缩确认与混装运行服务交接，保护压缩提交前的输入框与附件状态。
+- 依据构建实例修正三维体检并拦截无效实体。
+
+### v1.3.2
+- 默认工作模型候选与回退值升级为 **Gemini Helium**（保留 Hydrogen 向下兼容）。
+- 压缩统一走 DSH 原生 `/compact` 并修正 `/acompact` 转发接口，自动压缩不再吞掉输入框草稿，打包 ZIP 不再覆盖同名旧包。
 
 ## DSH 效率全家桶联动
 
