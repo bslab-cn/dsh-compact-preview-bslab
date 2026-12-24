@@ -1069,6 +1069,7 @@ table[data-dfr-table="1"] code {
           el.getAttribute?.("data-path"),
           el.getAttribute?.("data-file-path"),
           el.getAttribute?.("data-filepath"),
+          el.getAttribute?.("data-local-path"),
           el.getAttribute?.("data-full-path"),
           el.getAttribute?.("data-abs-path"),
           el.getAttribute?.("href"),
@@ -1873,6 +1874,10 @@ table[data-dfr-table="1"] code {
       menu.appendChild(header);
 
       const kind = previewKindOf(filePath);
+      const bananaOpen =
+        kind === "image" && typeof window !== "undefined" && typeof window.__dshBananaCanvasOpenImage === "function"
+          ? window.__dshBananaCanvasOpenImage
+          : null;
       const items = [
         ...(kind
           ? [
@@ -1886,6 +1891,14 @@ table[data-dfr-table="1"] code {
                         ? "🧊 3D 交互预览与闭合性体检"
                         : "▶️ 直接内置播放",
                 action: () => showPreviewModal(filePath),
+              },
+            ]
+          : []),
+        ...(bananaOpen
+          ? [
+              {
+                label: "🍌 在 Banana 画布中打开",
+                action: () => bananaOpen(filePath),
               },
             ]
           : []),
@@ -5064,6 +5077,8 @@ table[data-dfr-table="1"] code {
         }
 
         const onContextMenu = (e) => {
+          const targetEl = e.target instanceof Element ? e.target : e.target?.parentElement;
+          if (targetEl?.closest?.(".dbc-root")) return;
           const filePath = extractPathFromTarget(e.target);
           if (!filePath) return;
           e.preventDefault();
