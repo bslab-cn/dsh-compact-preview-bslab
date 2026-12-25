@@ -2,7 +2,7 @@
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
-> **v1.3.5 Highlights**: Adds native macOS WeChat Share, System Share Picker, and Copy File (`⌘V` paste into WeChat) actions to the right-click menu and all preview modal toolbars, automatically zipping folders in an isolated temp directory when sharing to WeChat.
+> **v1.3.5 Highlights**: Adds native macOS WeChat Share, System Share Picker, and Copy File (`⌘V`) actions; wraps `.xhtml` live error-bridge scripts in CDATA and upgrades static previews to streaming + `ETag` `304` caching; switches file watching to `fs.watch`, replaces URL polling with History route hooks, and adds adaptive watchdog backoff.
 >
 > **All-in-one Workspace, Sidebar, Preview & Auto-Compact Power-Pack for DeepSeek Harness (DSH) & DSH Go** — zero core patches, survives official upgrades.
 
