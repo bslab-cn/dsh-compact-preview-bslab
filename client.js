@@ -2740,6 +2740,173 @@ table[data-dfr-table="1"] code {
       return "";
     }
 
+    const historySubscribers = new WeakMap();
+
+    function subscribeHistoryRouteChange(callback, win = typeof window !== "undefined" ? window : null) {
+      if (!win || typeof callback !== "function") return () => {};
+      let state = historySubscribers.get(win);
+      if (!state) {
+        const listeners = new Set();
+        const notify = () => {
+          for (const fn of [...listeners]) {
+            try { fn(); } catch {}
+          }
+        };
+        state = {
+          count: 0,
+          listeners,
+          notify,
+          history: win.history || null,
+          origPush: null,
+          origReplace: null,
+          wrappedPush: null,
+          wrappedReplace: null,
+        };
+        if (state.history) {
+          if (typeof state.history.pushState === "function") {
+            const origPush = state.history.pushState;
+            const wrappedPush = function (...args) {
+              const ret = origPush.apply(this, args);
+              notify();
+              return ret;
+            };
+            state.origPush = origPush;
+            state.wrappedPush = wrappedPush;
+            try { state.history.pushState = wrappedPush; } catch {}
+          }
+          if (typeof state.history.replaceState === "function") {
+            const origReplace = state.history.replaceState;
+            const wrappedReplace = function (...args) {
+              const ret = origReplace.apply(this, args);
+              notify();
+              return ret;
+            };
+            state.origReplace = origReplace;
+            state.wrappedReplace = wrappedReplace;
+            try { state.history.replaceState = wrappedReplace; } catch {}
+          }
+        }
+        win.addEventListener?.("popstate", notify);
+        win.addEventListener?.("hashchange", notify);
+        historySubscribers.set(win, state);
+      }
+
+      state.listeners.add(callback);
+      state.count += 1;
+      let released = false;
+
+      return () => {
+        if (released) return;
+        released = true;
+        state.listeners.delete(callback);
+        state.count = Math.max(0, state.count - 1);
+        if (state.count === 0) {
+          if (state.history) {
+            if (state.wrappedPush && state.history.pushState === state.wrappedPush) {
+              try { state.history.pushState = state.origPush; } catch {}
+            }
+            if (state.wrappedReplace && state.history.replaceState === state.wrappedReplace) {
+              try { state.history.replaceState = state.origReplace; } catch {}
+            }
+          }
+          win.removeEventListener?.("popstate", state.notify);
+          win.removeEventListener?.("hashchange", state.notify);
+          historySubscribers.delete(win);
+        }
+      };
+    }
+
+    function createAdaptiveWatchdog({
+      tick,
+      setTimer = setTimeout,
+      clearTimer = clearTimeout,
+      isHidden = () => (typeof document !== "undefined" ? Boolean(document.hidden) : false),
+      fastMs = 1200,
+      slowMs = 6000,
+      healthyThreshold = 3,
+    } = {}) {
+      let timer = null;
+      let disposed = false;
+      let healthyStreak = 0;
+      let currentDelay = fastMs;
+
+      const clearPending = () => {
+        if (timer !== null) {
+          clearTimer(timer);
+          timer = null;
+        }
+      };
+
+      const schedule = (delay) => {
+        clearPending();
+        if (disposed || isHidden()) return;
+        timer = setTimer(() => {
+          timer = null;
+          run();
+        }, delay);
+      };
+
+      const run = () => {
+        if (disposed || isHidden()) {
+          clearPending();
+          return;
+        }
+        let healthy = true;
+        try {
+          if (typeof tick === "function") healthy = tick() !== false;
+        } catch {
+          healthy = false;
+        }
+        if (healthy) {
+          healthyStreak += 1;
+          currentDelay = healthyStreak >= healthyThreshold ? slowMs : fastMs;
+        } else {
+          healthyStreak = 0;
+          currentDelay = fastMs;
+        }
+        schedule(currentDelay);
+      };
+
+      const wake = (immediate = false) => {
+        if (disposed) return;
+        healthyStreak = 0;
+        currentDelay = fastMs;
+        if (isHidden()) {
+          clearPending();
+          return;
+        }
+        schedule(immediate ? 0 : fastMs);
+      };
+
+      const onVisibilityChange = () => {
+        if (disposed) return;
+        if (isHidden()) {
+          clearPending();
+        } else {
+          wake(false);
+        }
+      };
+
+      const start = () => {
+        if (disposed) return;
+        schedule(currentDelay);
+      };
+
+      const dispose = () => {
+        disposed = true;
+        clearPending();
+      };
+
+      return {
+        start,
+        run,
+        wake,
+        onVisibilityChange,
+        dispose,
+        getState: () => ({ disposed, healthyStreak, currentDelay, hasTimer: timer !== null }),
+      };
+    }
+
     function createDshLiveMonitorComponent() {
       const React = resolveReact();
       if (!React || typeof React.createElement !== "function") return null;
@@ -2783,17 +2950,18 @@ table[data-dfr-table="1"] code {
               offBs = runtimeBetterSidebar.subscribeSnapshot(() => syncFromUrl());
             }
           } catch {}
-          window.addEventListener("popstate", syncFromUrl);
-          window.addEventListener("hashchange", syncFromUrl);
-          const urlPoll = setInterval(syncFromUrl, 800);
+          const offHistory = subscribeHistoryRouteChange(syncFromUrl, window);
+          const urlPoll = setInterval(() => {
+            if (typeof document !== "undefined" && document.hidden) return;
+            syncFromUrl();
+          }, 5000);
           return () => {
             if (typeof offBs === "function") {
               try {
                 offBs();
               } catch {}
             }
-            window.removeEventListener("popstate", syncFromUrl);
-            window.removeEventListener("hashchange", syncFromUrl);
+            offHistory();
             clearInterval(urlPoll);
           };
         }, [visible, propSessionId]);
@@ -5277,7 +5445,7 @@ table[data-dfr-table="1"] code {
         let consecutiveMissing = 0;
         let lastAutoReportAt = 0;
         const runComposerWatchdog = () => {
-          if (disposed || (typeof document !== "undefined" && document.hidden)) return;
+          if (disposed || (typeof document !== "undefined" && document.hidden)) return true;
           healStaleContextSurface(document);
           const health = inspectComposerHealth(document);
           if (health.missing) {
@@ -5290,19 +5458,31 @@ table[data-dfr-table="1"] code {
               }
               syncRescueButton(true, health);
             }
-          } else {
-            if (consecutiveMissing >= 2) {
-              postComposerBlackbox("auto-recovered", health);
-            }
-            consecutiveMissing = 0;
-            syncRescueButton(false, health);
+            return false;
           }
+          if (consecutiveMissing >= 2) {
+            postComposerBlackbox("auto-recovered", health);
+          }
+          consecutiveMissing = 0;
+          syncRescueButton(false, health);
+          return true;
         };
-        const healInterval = setInterval(runComposerWatchdog, 1200);
+        const composerWatchdog = createAdaptiveWatchdog({
+          tick: runComposerWatchdog,
+          fastMs: 1200,
+          slowMs: 6000,
+          healthyThreshold: 3,
+        });
+        composerWatchdog.start();
+        const onWatchdogVisibility = () => composerWatchdog.onVisibilityChange();
+        document.addEventListener?.("visibilitychange", onWatchdogVisibility);
+        const offWatchdogRoute = subscribeHistoryRouteChange(() => composerWatchdog.wake(false), window);
         const onWindowError = (ev) => {
+          composerWatchdog.wake(false);
           recordClientError("error", ev?.message || ev?.error?.message, ev?.error?.stack);
         };
         const onUnhandledRejection = (ev) => {
+          composerWatchdog.wake(false);
           const r = ev?.reason;
           recordClientError("unhandledrejection", r?.message || r, r?.stack);
         };
@@ -5350,7 +5530,10 @@ table[data-dfr-table="1"] code {
               if (disposed) return;
               const { needTables, needHeal, needWsPins, tableRoots } = classifyMutationBatch(mutations);
               if (needTables) scheduleEnhanceTables(tableRoots);
-              if (needHeal) scheduleHealSurface();
+              if (needHeal) {
+                scheduleHealSurface();
+                composerWatchdog.wake(false);
+              }
               if (needWsPins) {
                 workspacePinCtrl?.scheduleSyncDom?.();
                 sessionAutoPinCtrl?.scheduleSyncDom?.();
@@ -5391,7 +5574,9 @@ table[data-dfr-table="1"] code {
           pendingTableRoots.clear();
           if (healTimer) clearTimeout(healTimer);
           healTimer = null;
-          clearInterval(healInterval);
+          composerWatchdog.dispose();
+          document.removeEventListener?.("visibilitychange", onWatchdogVisibility);
+          offWatchdogRoute();
           window.removeEventListener("error", onWindowError);
           window.removeEventListener("unhandledrejection", onUnhandledRejection);
           if (tableObserver) tableObserver.disconnect();
@@ -5471,6 +5656,8 @@ table[data-dfr-table="1"] code {
     exports.showContextMenu = showContextMenu;
     exports.showPreviewModal = showPreviewModal;
     exports.sharePath = sharePath;
+    exports.subscribeHistoryRouteChange = subscribeHistoryRouteChange;
+    exports.createAdaptiveWatchdog = createAdaptiveWatchdog;
     return module.exports;
   },
 });

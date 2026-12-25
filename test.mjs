@@ -3023,3 +3023,156 @@ test("writePluginLog 在单测模式下跳过默认 runtime.log，显式 logPath
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("subscribeHistoryRouteChange 支持引用计数拦截 pushState/replaceState 并在全部释放后还原", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const src = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  let modMap = null;
+  runInNewContext(src, {
+    window: { __ModuleLoader__: { load: (m) => { modMap = m; } } },
+    setTimeout,
+    clearTimeout,
+  });
+  const mod = modMap.factory(() => null);
+
+  const calls = [];
+  const winListeners = new Map();
+  const origPush = function (_state, _title, url) { calls.push(`push:${url}`); };
+  const origReplace = function (_state, _title, url) { calls.push(`replace:${url}`); };
+  const fakeWin = {
+    history: { pushState: origPush, replaceState: origReplace },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    emit(type) {
+      for (const fn of [...(winListeners.get(type) || [])]) fn();
+    },
+  };
+
+  let hitsA = 0;
+  let hitsB = 0;
+  const offA = mod.subscribeHistoryRouteChange(() => { hitsA += 1; }, fakeWin);
+  const offB = mod.subscribeHistoryRouteChange(() => { hitsB += 1; }, fakeWin);
+
+  assert.notEqual(fakeWin.history.pushState, origPush);
+  assert.notEqual(fakeWin.history.replaceState, origReplace);
+
+  fakeWin.history.pushState(null, "", "/session-a");
+  assert.equal(hitsA, 1);
+  assert.equal(hitsB, 1);
+  fakeWin.history.replaceState(null, "", "/session-b");
+  assert.equal(hitsA, 2);
+  assert.equal(hitsB, 2);
+  fakeWin.emit("popstate");
+  fakeWin.emit("hashchange");
+  assert.equal(hitsA, 4);
+  assert.equal(hitsB, 4);
+
+  // 释放一个订阅者时包装仍保留，且重复调用 offA 不会误减计数
+  offA();
+  offA();
+  assert.notEqual(fakeWin.history.pushState, origPush);
+  fakeWin.history.pushState(null, "", "/session-c");
+  assert.equal(hitsA, 4);
+  assert.equal(hitsB, 5);
+
+  // 释放最后一个订阅者后干净还原原生 history 方法和事件监听
+  offB();
+  assert.equal(fakeWin.history.pushState, origPush);
+  assert.equal(fakeWin.history.replaceState, origReplace);
+  assert.equal(winListeners.get("popstate")?.size || 0, 0);
+  assert.equal(winListeners.get("hashchange")?.size || 0, 0);
+  fakeWin.history.pushState(null, "", "/session-d");
+  assert.equal(hitsB, 5);
+  assert.deepEqual(calls, ["push:/session-a", "replace:/session-b", "push:/session-c", "push:/session-d"]);
+});
+
+test("createAdaptiveWatchdog 健康连续 3 次退避至 6000ms，异常/唤醒切回 1200ms 且隐藏态休眠", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const src = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  let modMap = null;
+  runInNewContext(src, {
+    window: { __ModuleLoader__: { load: (m) => { modMap = m; } } },
+    setTimeout,
+    clearTimeout,
+  });
+  const mod = modMap.factory(() => null);
+
+  let seq = 1;
+  const scheduled = new Map();
+  let lastDelay = null;
+  let hidden = false;
+  let nextHealthy = true;
+  let tickCount = 0;
+
+  const wd = mod.createAdaptiveWatchdog({
+    tick: () => {
+      tickCount += 1;
+      return nextHealthy;
+    },
+    setTimer: (fn, delay) => {
+      const id = seq++;
+      lastDelay = delay;
+      scheduled.set(id, { fn, delay });
+      return id;
+    },
+    clearTimer: (id) => { scheduled.delete(id); },
+    isHidden: () => hidden,
+    fastMs: 1200,
+    slowMs: 6000,
+    healthyThreshold: 3,
+  });
+
+  const fireNext = () => {
+    const entry = scheduled.entries().next().value;
+    assert.ok(entry, "应存在待触发定时器");
+    const [id, item] = entry;
+    scheduled.delete(id);
+    item.fn();
+  };
+
+  wd.start();
+  assert.equal(lastDelay, 1200);
+
+  fireNext(); // 第 1 次健康
+  assert.equal(lastDelay, 1200);
+  fireNext(); // 第 2 次健康
+  assert.equal(lastDelay, 1200);
+  fireNext(); // 第 3 次健康 -> 退避至 6000ms
+  assert.equal(lastDelay, 6000);
+  assert.equal(wd.getState().currentDelay, 6000);
+
+  // 收到唤醒（如 needHeal 突变）立即缩短为 1200ms 快检
+  wd.wake(false);
+  assert.equal(lastDelay, 1200);
+  assert.equal(wd.getState().healthyStreak, 0);
+
+  // 检测异常时保持 1200ms
+  nextHealthy = false;
+  fireNext();
+  assert.equal(lastDelay, 1200);
+  assert.equal(wd.getState().healthyStreak, 0);
+
+  // 页面隐藏完全休眠，清理定时器
+  hidden = true;
+  wd.onVisibilityChange();
+  assert.equal(scheduled.size, 0);
+  assert.equal(wd.getState().hasTimer, false);
+
+  // 恢复可见自动重启快检
+  hidden = false;
+  wd.onVisibilityChange();
+  assert.equal(scheduled.size, 1);
+  assert.equal(lastDelay, 1200);
+
+  const countBeforeDispose = tickCount;
+  wd.dispose();
+  assert.equal(scheduled.size, 0);
+  wd.wake(true);
+  assert.equal(scheduled.size, 0);
+  assert.equal(tickCount, countBeforeDispose);
+});
