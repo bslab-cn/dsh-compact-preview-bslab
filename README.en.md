@@ -52,6 +52,8 @@ npm test
 - Added native macOS sharing bridge (`macos-share.swift` + `share-bridge.js`) supporting Send to WeChat, System Share Picker (WeChat/QQ/AirDrop), and Copy File (`⌘V` paste into WeChat) with `pluginkit` check and JXA fallback.
 - Added quick share buttons to the context menu and all four preview modal toolbars (`web`, `image`, `model3d`, `video`/`audio`) with wrap-safe responsive layout.
 - Automatically zips directories into an isolated temp directory (with 24h stale cleanup) when sharing folders to WeChat, and added the guarded `/plugins/finder-reveal/share` endpoint.
+- Wrapped `.xhtml` live error-bridge scripts in CDATA for valid XML parsing, and upgraded static file previews to streaming responses with `ETag` `304` caching.
+- Switched live file watching to event-driven `fs.watch` with unified unload cleanup, replaced URL polling with History route hooks, and added adaptive backoff and hidden-tab sleep to the composer watchdog.
 
 ### v1.3.4
 - Merged the Banana Canvas open entry into the unified image context menu while excluding right-click conflicts inside the canvas.
