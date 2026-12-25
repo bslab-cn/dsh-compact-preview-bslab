@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
-import { appendFileSync, closeSync, copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, watch as fsWatch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,9 +16,19 @@ export const name = "dsh-finder-reveal";
 export const inject = ["commands"];
 
 const __pluginDir = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PLUGIN_LOG_PATH = join(__pluginDir, "runtime.log");
 const PLUGIN_LOG_MAX_BYTES = 320 * 1024;
 const PLUGIN_LOG_KEEP_BYTES = 160 * 1024;
 let pluginLogWriteCount = 0;
+
+function isRunningUnderTest() {
+  if (process.env.NODE_ENV === "test") return true;
+  if (process.env.NODE_TEST_CONTEXT) return true;
+  if (Array.isArray(process.execArgv) && process.execArgv.some((arg) => arg === "--test" || arg.startsWith("--test-"))) {
+    return true;
+  }
+  return false;
+}
 
 function rotatePluginLogIfNeeded(logPath) {
   try {
@@ -48,14 +58,42 @@ function rotatePluginLogIfNeeded(logPath) {
   } catch {}
 }
 
-function writePluginLog(msg, detail) {
+export function writePluginLog(msg, detail, { logPath } = {}) {
   try {
-    const logPath = join(__pluginDir, "runtime.log");
+    if (!logPath && isRunningUnderTest()) return;
+    const resolvedLogPath = logPath || DEFAULT_PLUGIN_LOG_PATH;
     const line = `[${new Date().toISOString()}] [dsh-finder-reveal] ${msg}${detail ? " " + JSON.stringify(detail) : ""}\n`;
-    appendFileSync(logPath, line, "utf8");
+    appendFileSync(resolvedLogPath, line, "utf8");
     pluginLogWriteCount += 1;
-    if (pluginLogWriteCount % 16 === 0 || line.length >= 4096) rotatePluginLogIfNeeded(logPath);
+    if (pluginLogWriteCount % 16 === 0 || line.length >= 4096) rotatePluginLogIfNeeded(resolvedLogPath);
   } catch {}
+}
+
+function buildWeakEtag(size, mtimeMs, suffix = "") {
+  const safeSize = Number.isFinite(size) ? Math.max(0, Math.floor(size)) : 0;
+  const safeMtime = Number.isFinite(mtimeMs) ? Math.floor(mtimeMs) : 0;
+  return `W/"${safeSize}-${safeMtime}${suffix}"`;
+}
+
+function matchesIfNoneMatch(headerVal, etag) {
+  if (typeof headerVal !== "string" || !headerVal.trim()) return false;
+  const target = etag.trim();
+  const targetOpaque = target.startsWith("W/") ? target.slice(2) : target;
+  return headerVal.split(",").some((part) => {
+    const token = part.trim();
+    if (!token) return false;
+    if (token === "*" || token === target) return true;
+    const opaque = token.startsWith("W/") ? token.slice(2) : token;
+    return opaque === targetOpaque;
+  });
+}
+
+const activeWatchCleaners = new Set();
+
+export function closeAllFileWatches() {
+  for (const close of [...activeWatchCleaners]) {
+    try { close(); } catch {}
+  }
 }
 
 export function isBlockedSensitivePath(targetPath) {
@@ -485,27 +523,72 @@ export function handleViewRequest(
       return;
     }
 
-    let content = readFile(realPath);
     const wantsDownload = parsedUrl.searchParams.get("download") === "1";
     const isHtmlDoc = ext === ".html" || ext === ".htm" || ext === ".xhtml";
     const wantsLiveBridge = parsedUrl.searchParams.get("live") === "1" && isHtmlDoc;
+    const etag = buildWeakEtag(info.size, info.mtimeMs, wantsLiveBridge ? "-live" : "");
+    const ifNoneMatch = req.headers?.["if-none-match"] ?? req.headers?.["If-None-Match"];
+    if (!wantsDownload && matchesIfNoneMatch(ifNoneMatch, etag)) {
+      res.writeHead(304, {
+        ETag: etag,
+        "Cache-Control": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end();
+      return;
+    }
+
     const isSvg = String(mime).toLowerCase().startsWith("image/svg+xml");
     const headers = {
       "Content-Type": mime,
       "X-Content-Type-Options": "nosniff",
+      ETag: etag,
       ...(isSvg
         ? { "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox" }
         : isHtmlDoc && !wantsDownload
           ? { "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-modals" }
           : {}),
-      "Cache-Control": "no-store",
+      "Cache-Control": wantsDownload ? "no-store" : "no-cache",
     };
     if (wantsDownload) {
       const safeName = basename(normalized).replace(/["\\;\r\n\0]/g, "_") || "file.html";
       headers["Content-Disposition"] = `attachment; filename="${safeName}"`;
-    } else if (wantsLiveBridge) {
+    }
+
+    const hasCustomReadFile = readFile !== readFileSync;
+    const hasCustomCreateStream = createStream !== createReadStream;
+    const useStreaming = !wantsLiveBridge && (hasCustomCreateStream || !hasCustomReadFile);
+    if (useStreaming) {
+      headers["Content-Length"] = String(info.size);
+      res.writeHead(200, headers);
+      const fileStream = createStream(realPath);
+      if (typeof res.on === "function" && typeof fileStream.pipe === "function") {
+        res.on("close", () => { try { fileStream.destroy?.(); } catch {} });
+        fileStream.on?.("error", () => { try { fileStream.destroy?.(); res.end?.(); } catch {} });
+        fileStream.pipe(res);
+        return;
+      }
+      const chunks = [];
+      fileStream.on?.("data", (chunk) => {
+        if (typeof res.write === "function") res.write(chunk);
+        else chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      });
+      fileStream.on?.("end", () => {
+        try {
+          res.end?.(typeof res.write === "function" ? undefined : Buffer.concat(chunks));
+        } catch {}
+      });
+      fileStream.on?.("error", () => { try { fileStream.destroy?.(); res.end?.(); } catch {} });
+      return;
+    }
+
+    let content = readFile(realPath);
+    if (!wantsDownload && wantsLiveBridge) {
       // 内置报错风暴限流（1秒最多5条+同错去重），防止 rAF 死循环抛错卡死宿主 UI
-      const bridgeScript = `<script data-dfr-error-bridge>(function(){if(window.__dfrErrBridge)return;window.__dfrErrBridge=1;var winStart=0,winCnt=0,lastKey="";var post=function(p){try{var now=Date.now();if(now-winStart>1000){winStart=now;winCnt=0;}var key=String(p.message||"")+"@"+String(p.line||0);if(key===lastKey&&winCnt>=2)return;if(winCnt>=5)return;winCnt++;lastKey=key;window.parent&&window.parent.postMessage(p,"*");}catch(e){}};window.addEventListener("error",function(e){post({type:"dfr-html-error",message:String(e.message||"Runtime error"),source:String(e.filename||""),line:Number(e.lineno||0),col:Number(e.colno||0),stack:String((e.error&&e.error.stack)||"")});});window.addEventListener("unhandledrejection",function(e){var r=e.reason;post({type:"dfr-html-error",message:String((r&&r.message)||r||"Unhandled promise rejection"),source:"",line:0,col:0,stack:String((r&&r.stack)||"")});});})();</script>`;
+      const bridgeInner = `(function(){if(window.__dfrErrBridge)return;window.__dfrErrBridge=1;var winStart=0,winCnt=0,lastKey="";var post=function(p){try{var now=Date.now();if(now-winStart>1000){winStart=now;winCnt=0;}var key=String(p.message||"")+"@"+String(p.line||0);if(key===lastKey&&winCnt>=2)return;if(winCnt>=5)return;winCnt++;lastKey=key;window.parent&&window.parent.postMessage(p,"*");}catch(e){}};window.addEventListener("error",function(e){post({type:"dfr-html-error",message:String(e.message||"Runtime error"),source:String(e.filename||""),line:Number(e.lineno||0),col:Number(e.colno||0),stack:String((e.error&&e.error.stack)||"")});});window.addEventListener("unhandledrejection",function(e){var r=e.reason;post({type:"dfr-html-error",message:String((r&&r.message)||r||"Unhandled promise rejection"),source:"",line:0,col:0,stack:String((r&&r.stack)||"")});});})();`;
+      const bridgeScript = ext === ".xhtml"
+        ? `<script data-dfr-error-bridge="1">//<![CDATA[\n${bridgeInner}\n//]]></script>`
+        : `<script data-dfr-error-bridge>${bridgeInner}</script>`;
       const htmlStr = Buffer.isBuffer(content) ? content.toString("utf8") : String(content);
       content = /<head[^>]*>/i.test(htmlStr)
         ? htmlStr.replace(/<head[^>]*>/i, (m) => `${m}\n${bridgeScript}`)
@@ -519,7 +602,20 @@ export function handleViewRequest(
   }
 }
 
-export function handleWatchRequest(req, res, { exists = existsSync, stat = statSync, lstat = null, realpath = null } = {}) {
+export function handleWatchRequest(
+  req,
+  res,
+  {
+    exists = existsSync,
+    stat = statSync,
+    lstat = null,
+    realpath = null,
+    watch = fsWatch,
+    debounceMs = 80,
+    fallbackPollMs = 3000,
+    watchSet = activeWatchCleaners,
+  } = {},
+) {
   const sendText = (status, text) => {
     res.writeHead(status, {
       "Content-Type": "text/plain; charset=utf-8",
@@ -556,15 +652,15 @@ export function handleWatchRequest(req, res, { exists = existsSync, stat = statS
   const startedAt = Date.now();
   const MAX_WATCH_TTL_MS = 30 * 60_000;
   let cleaned = false;
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    clearInterval(timer);
-  };
-  const timer = setInterval(() => {
-    if (res.writableEnded || res.destroyed || (Date.now() - startedAt) > MAX_WATCH_TTL_MS) {
-      cleanup();
-      try { if (!res.writableEnded) res.end?.(); } catch {}
+  let watcher = null;
+  let debounceTimer = null;
+  let fallbackTimer = null;
+
+  const isClosed = () => Boolean(cleaned || res.writableEnded || res.destroyed || (Date.now() - startedAt) > MAX_WATCH_TTL_MS);
+
+  const checkChange = () => {
+    if (isClosed()) {
+      cleanup(true);
       return;
     }
     try {
@@ -575,10 +671,64 @@ export function handleWatchRequest(req, res, { exists = existsSync, stat = statS
         res.write?.(`event: reload\ndata: ${JSON.stringify({ stamp: next, at: Date.now() })}\n\n`);
       }
     } catch {}
-  }, 450);
-  timer.unref?.();
-  req.on?.("close", cleanup);
-  res.on?.("close", cleanup);
+  };
+
+  const attachWatcher = () => {
+    if (cleaned || typeof watch !== "function") return;
+    if (watcher) {
+      try { watcher.close?.(); } catch {}
+      watcher = null;
+    }
+    try {
+      const nextWatcher = watch(realPath, { persistent: false }, (eventType) => {
+        if (cleaned) return;
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          debounceTimer = null;
+          if (eventType === "rename") attachWatcher();
+          checkChange();
+        }, debounceMs);
+        debounceTimer.unref?.();
+      });
+      nextWatcher?.on?.("error", () => {
+        if (watcher === nextWatcher) watcher = null;
+      });
+      watcher = nextWatcher || null;
+    } catch {
+      watcher = null;
+    }
+  };
+
+  const cleanup = (endResponse = false) => {
+    if (cleaned) return;
+    cleaned = true;
+    watchSet?.delete?.(closeForDispose);
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (fallbackTimer) {
+      clearInterval(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (watcher) {
+      try { watcher.close?.(); } catch {}
+      watcher = null;
+    }
+    if (endResponse) {
+      try { if (!res.writableEnded) res.end?.(); } catch {}
+    }
+  };
+
+  const closeForDispose = () => cleanup(true);
+  watchSet?.add?.(closeForDispose);
+
+  attachWatcher();
+  fallbackTimer = setInterval(checkChange, fallbackPollMs);
+  fallbackTimer.unref?.();
+  req.on?.("close", () => cleanup(false));
+  res.on?.("close", () => cleanup(false));
+  return closeForDispose;
 }
 
 export function handleMeshInspectRequest(req, res, { inspect = inspectMeshFile } = {}) {
@@ -3173,10 +3323,18 @@ function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspa
     writePluginLog("webServer routes skipped: connection admission service unavailable");
     return false;
   }
+  const scopeWatchers = new Set();
+  if (typeof scope?.effect === "function") {
+    scope.effect(() => () => {
+      for (const close of [...scopeWatchers]) {
+        try { close(); } catch {}
+      }
+    });
+  }
   const routes = [
     { kind: "exact", path: "/plugins/finder-reveal/open", handler: guardDshRouteHandler(connection, (req, res) => void handleOpenRequest(req, res)) },
     { kind: "exact", path: "/plugins/finder-reveal/view", handler: guardDshRouteHandler(connection, (req, res) => handleViewRequest(req, res)) },
-    { kind: "exact", path: "/plugins/finder-reveal/watch", handler: guardDshRouteHandler(connection, (req, res) => handleWatchRequest(req, res)) },
+    { kind: "exact", path: "/plugins/finder-reveal/watch", handler: guardDshRouteHandler(connection, (req, res) => handleWatchRequest(req, res, { watchSet: scopeWatchers })) },
     { kind: "exact", path: "/plugins/finder-reveal/mesh-inspect", handler: guardDshRouteHandler(connection, (req, res) => handleMeshInspectRequest(req, res)) },
     { kind: "exact", path: "/plugins/finder-reveal/zip", handler: guardDshRouteHandler(connection, (req, res) => void handleZipRequest(req, res)) },
     { kind: "exact", path: "/plugins/finder-reveal/share", handler: guardDshRouteHandler(connection, (req, res) => void handleShareRequest(req, res)) },

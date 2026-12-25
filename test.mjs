@@ -24,6 +24,7 @@ import {
   handleOpenRequest,
   handleShareRequest,
   handleViewRequest,
+  handleWatchRequest,
   handleWorkspacePinsRequest,
   handleZipRequest,
   normalizeLocalPath,
@@ -31,6 +32,7 @@ import {
   readWorkspacePinState,
   resolveExistingTarget,
   writePinnedWorkspaceIds,
+  writePluginLog,
   writeWorkspacePinState,
 } from "./index.js";
 import {
@@ -2755,5 +2757,269 @@ test("client.js 右键菜单与四类预览顶栏均挂载发微信/系统分享
     assert.ok(barLabels.includes("💬 发微信"), path);
     assert.ok(barLabels.includes("↗️ 分享"), path);
     assert.ok(barLabels.includes("📎 复制文件"), path);
+  }
+});
+
+test("handleViewRequest .xhtml?live=1 使用 CDATA 与带值属性保持 XML 合法", () => {
+  const xhtml = `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>X</title></head><body><p>ok</p></body></html>`;
+  const mkRes = () => {
+    let status = 0;
+    let headers = {};
+    let body = "";
+    return {
+      writeHead(code, h) { status = code; headers = h || {}; },
+      end(chunk) { body = String(chunk || ""); },
+      get status() { return status; },
+      get headers() { return headers; },
+      get body() { return body; },
+    };
+  };
+
+  const rx = mkRes();
+  handleViewRequest(
+    { method: "GET", url: "/plugins/finder-reveal/view?path=/Users/demo/page.xhtml&live=1", headers: {} },
+    rx,
+    {
+      exists: () => true,
+      stat: () => ({ isFile: () => true, size: xhtml.length, mtimeMs: 1700000000123 }),
+      readFile: () => Buffer.from(xhtml, "utf8"),
+    },
+  );
+  assert.equal(rx.status, 200);
+  assert.match(rx.headers["Content-Type"], /^(?:application\/xhtml\+xml|text\/html)/);
+  assert.equal(rx.headers.ETag, `W/"${xhtml.length}-1700000000123-live"`);
+  assert.match(rx.body, /<script data-dfr-error-bridge="1">\/\/<!\[CDATA\[/);
+  assert.match(rx.body, /\/\/\]\]><\/script>/);
+  const withoutCdata = rx.body.replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
+  assert.equal(/&&/.test(withoutCdata), false, "CDATA 外不应出现裸 && 实体");
+  assert.equal(/<script\s+data-dfr-error-bridge(?:\s|>)/.test(withoutCdata), false, "XHTML 属性必须带值");
+
+  const rh = mkRes();
+  handleViewRequest(
+    { method: "GET", url: "/plugins/finder-reveal/view?path=/Users/demo/page.html&live=1", headers: {} },
+    rh,
+    {
+      exists: () => true,
+      stat: () => ({ isFile: () => true, size: 64, mtimeMs: 1700000000456 }),
+      readFile: () => Buffer.from("<html><head></head><body>ok</body></html>", "utf8"),
+    },
+  );
+  assert.equal(rh.status, 200);
+  assert.match(rh.body, /<script data-dfr-error-bridge>\(function\(\)/);
+  assert.equal(rh.body.includes("CDATA"), false);
+});
+
+test("handleViewRequest 支持 ETag 304 协商缓存与静态大文件流式传输", async () => {
+  let readCalls = 0;
+  let streamCalls = 0;
+  let streamDestroyed = false;
+  let closeHandler = null;
+  const bodyChunks = [];
+  const sampleBuf = Buffer.from("STATIC-STREAM-PAYLOAD");
+
+  const mkRes = () => ({
+    status: 0,
+    headers: {},
+    ended: false,
+    writeHead(code, h) { this.status = code; this.headers = h || {}; },
+    write(chunk) { bodyChunks.push(Buffer.from(chunk)); },
+    end(chunk) {
+      if (chunk) bodyChunks.push(Buffer.from(chunk));
+      this.ended = true;
+    },
+    on(evt, fn) { if (evt === "close") closeHandler = fn; },
+    once() {},
+    emit() {},
+  });
+
+  // 1) 命中 ETag 直接返回 304，零磁盘读取
+  const r304 = mkRes();
+  const expectedEtag = `W/"${sampleBuf.length}-1700000001999"`;
+  handleViewRequest(
+    {
+      method: "GET",
+      url: "/plugins/finder-reveal/view?path=/Users/demo/report.html",
+      headers: { "if-none-match": expectedEtag },
+    },
+    r304,
+    {
+      exists: () => true,
+      stat: () => ({ isFile: () => true, size: sampleBuf.length, mtimeMs: 1700000001999.8 }),
+      readFile: () => { readCalls += 1; return sampleBuf; },
+      createStream: () => { streamCalls += 1; return Readable.from([sampleBuf]); },
+    },
+  );
+  assert.equal(r304.status, 304);
+  assert.equal(r304.headers.ETag, expectedEtag);
+  assert.equal(readCalls, 0);
+  assert.equal(streamCalls, 0);
+
+  // 2) ?live=1 使用带 -live 的 ETag，不与普通 ETag 混用
+  const rLiveMiss = mkRes();
+  handleViewRequest(
+    {
+      method: "GET",
+      url: "/plugins/finder-reveal/view?path=/Users/demo/page.html&live=1",
+      headers: { "if-none-match": expectedEtag },
+    },
+    rLiveMiss,
+    {
+      exists: () => true,
+      stat: () => ({ isFile: () => true, size: sampleBuf.length, mtimeMs: 1700000001999.8 }),
+      readFile: () => { readCalls += 1; return Buffer.from("<head></head>"); },
+    },
+  );
+  assert.equal(rLiveMiss.status, 200);
+  assert.equal(rLiveMiss.headers.ETag, `W/"${sampleBuf.length}-1700000001999-live"`);
+  assert.equal(readCalls, 1);
+
+  // 3) 静态文件显式流式输出，携带 Content-Length 并在 close 时销毁流
+  const rStream = mkRes();
+  readCalls = 0;
+  let piped = false;
+  handleViewRequest(
+    {
+      method: "GET",
+      url: "/plugins/finder-reveal/view?path=/Users/demo/report.html",
+      headers: {},
+    },
+    rStream,
+    {
+      exists: () => true,
+      stat: () => ({ isFile: () => true, size: sampleBuf.length, mtimeMs: 1700000001999.8 }),
+      readFile: () => { readCalls += 1; return sampleBuf; },
+      createStream: () => {
+        streamCalls += 1;
+        return {
+          on() {},
+          destroy() { streamDestroyed = true; },
+          pipe(dest) { piped = true; dest.end(sampleBuf); },
+        };
+      },
+    },
+  );
+  assert.equal(rStream.status, 200);
+  assert.equal(rStream.headers["Content-Length"], String(sampleBuf.length));
+  assert.equal(rStream.headers.ETag, expectedEtag);
+  assert.equal(piped, true);
+  assert.equal(streamCalls, 1);
+  assert.equal(readCalls, 0);
+  closeHandler?.();
+  assert.equal(streamDestroyed, true);
+});
+
+test("handleWatchRequest 事件驱动防抖监听并随插件 dispose 统一回收", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dfr-watch-dispose-"));
+  const filePath = join(dir, "index.html");
+  writeFileSync(filePath, "<h1>v1</h1>", "utf8");
+  const cleanups = [];
+  const routes = new Map();
+  let watcherCb = null;
+  let watcherClosed = 0;
+
+  const ctx = {
+    effect(fn) {
+      const cleanup = fn();
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+    },
+    get(key) {
+      if (key === "webServer") {
+        return {
+          register(def) {
+            routes.set(def.path, def.handler);
+            return () => routes.delete(def.path);
+          },
+        };
+      }
+      if (key === "connection") {
+        return {
+          authorize: () => true,
+          requestRejection: () => null,
+        };
+      }
+      return null;
+    },
+  };
+
+  try {
+    apply(ctx, { autoTitle: false, autoPinOnReply: false });
+    const watchSet = new Set();
+    let ended = false;
+    const chunks = [];
+    let currentMtime = 1000;
+    const fakeReq = {
+      method: "GET",
+      url: `/plugins/finder-reveal/watch?path=${encodeURIComponent(filePath)}`,
+      headers: { host: "127.0.0.1:3000" },
+      on() {},
+    };
+    const fakeRes = {
+      writableEnded: false,
+      destroyed: false,
+      writeHead() {},
+      write(chunk) { chunks.push(String(chunk)); },
+      end() { ended = true; this.writableEnded = true; },
+      on() {},
+    };
+
+    handleWatchRequest(fakeReq, fakeRes, {
+      stat: () => ({ mtimeMs: currentMtime, size: 11 }),
+      watch: (_p, _opts, cb) => {
+        watcherCb = cb;
+        return {
+          on() {},
+          close() { watcherClosed += 1; },
+        };
+      },
+      debounceMs: 20,
+      fallbackPollMs: 60_000,
+      watchSet,
+    });
+
+    assert.equal(watchSet.size, 1);
+    assert.ok(chunks.some((c) => c.includes("event: ready")));
+
+    currentMtime = 2000;
+    watcherCb?.("change");
+    watcherCb?.("change");
+    await new Promise((r) => setTimeout(r, 45));
+    const reloadEvents = chunks.filter((c) => c.includes("event: reload"));
+    assert.equal(reloadEvents.length, 1, "连续变更事件应防抖合并");
+
+    // 模拟重命名原子替换会重挂 watcher
+    watcherCb?.("rename");
+    await new Promise((r) => setTimeout(r, 45));
+    assert.ok(watcherClosed >= 1, "rename 后应关闭旧 watcher 并重挂");
+
+    for (const close of [...watchSet]) close();
+    assert.equal(ended, true);
+    assert.equal(watchSet.size, 0);
+
+    // 验证通过 apply 卸载链路触发清理，routes 被摘除
+    assert.ok(routes.has("/plugins/finder-reveal/watch"));
+    for (const fn of cleanups.splice(0).reverse()) fn();
+    assert.equal(routes.has("/plugins/finder-reveal/watch"), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("writePluginLog 在单测模式下跳过默认 runtime.log，显式 logPath 仍可落盘", () => {
+  const defaultLogPath = new URL("./runtime.log", import.meta.url);
+  const before = readFileSync(defaultLogPath, "utf8");
+  const marker = `dfr-test-log-guard-${Date.now()}`;
+  writePluginLog(marker, { check: true });
+  const after = readFileSync(defaultLogPath, "utf8");
+  assert.equal(after.length, before.length, "单测默认不应写入仓库 runtime.log");
+  assert.equal(after.includes(marker), false);
+
+  const dir = mkdtempSync(join(tmpdir(), "dfr-log-custom-"));
+  try {
+    const customLog = join(dir, "custom.log");
+    writePluginLog(marker, { custom: true }, { logPath: customLog });
+    const text = readFileSync(customLog, "utf8");
+    assert.match(text, new RegExp(marker));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
