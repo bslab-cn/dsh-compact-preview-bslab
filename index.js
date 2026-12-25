@@ -6,6 +6,11 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path
 import { fileURLToPath } from "node:url";
 import { inspectMeshFile } from "./mesh-inspect.js";
 import { registerFinderRevealDshGoNative } from "./dsh-go-native.js";
+import {
+  SHARE_MODES,
+  createShareZipForDirectory,
+  defaultRunShare,
+} from "./share-bridge.js";
 
 export const name = "dsh-finder-reveal";
 export const inject = ["commands"];
@@ -685,6 +690,117 @@ export async function handleZipRequest(
   if (!zipped.ok) return json(500, { ok: false, error: zipped.error });
   await runOpener(zipPath, true);
   return json(200, { ok: true, zipPath });
+}
+
+export async function handleShareRequest(
+  req,
+  res,
+  {
+    exists = existsSync,
+    stat = statSync,
+    lstat = null,
+    realpath = null,
+    runShare = defaultRunShare,
+    runZip = defaultRunZip,
+    tempBaseDir,
+    mkdir,
+    readdir,
+    rm,
+    now,
+  } = {},
+) {
+  const json = (status, body) => {
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify(body));
+  };
+  if ((req.method || "GET").toUpperCase() !== "POST") {
+    return json(405, { ok: false, error: "仅支持 POST 请求" });
+  }
+  if (!isAllowedOrigin(req)) {
+    return json(403, { ok: false, error: "拒绝跨站调用" });
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+  } catch {
+    return json(400, { ok: false, error: "请求地址无效" });
+  }
+
+  const mode = (parsedUrl.searchParams.get("mode") || "wechat").trim().toLowerCase();
+  if (!SHARE_MODES.has(mode)) {
+    return json(400, { ok: false, error: `不支持的分享模式：${mode}` });
+  }
+
+  const rawPath = parsedUrl.searchParams.get("path") || "";
+  if (!rawPath.trim()) {
+    return json(400, { ok: false, error: "缺少文件路径" });
+  }
+  const targetPath = normalizeLocalPath(rawPath, { exists });
+  if (!targetPath) {
+    return json(400, { ok: false, error: "无效的本地路径" });
+  }
+  if (isBlockedSensitivePath(targetPath)) {
+    return json(403, { ok: false, error: "出于安全限制，拒绝分享敏感路径或凭据文件" });
+  }
+  if (!exists(targetPath)) {
+    return json(404, { ok: false, error: "文件不存在" });
+  }
+  const { realPath } = tryResolveRealpath(targetPath, { exists, stat, lstat, realpath });
+  if (isBlockedSensitivePath(realPath)) {
+    return json(403, { ok: false, error: "出于安全限制，拒绝通过符号链接分享敏感路径" });
+  }
+
+  let isDirectory = false;
+  try {
+    const info = stat(targetPath);
+    isDirectory = Boolean(info && typeof info.isDirectory === "function" && info.isDirectory());
+  } catch (err) {
+    return json(500, { ok: false, error: err instanceof Error ? err.message : "读取文件信息失败" });
+  }
+
+  if (isDirectory && mode === "wechat") {
+    const zipped = await createShareZipForDirectory(targetPath, {
+      runZip,
+      ...(tempBaseDir ? { tempBaseDir } : {}),
+      ...(mkdir ? { mkdir } : {}),
+      ...(readdir ? { readdir } : {}),
+      stat,
+      ...(rm ? { rm } : {}),
+      ...(now !== undefined ? { now } : {}),
+    });
+    if (!zipped.ok) {
+      return json(500, { ok: false, error: zipped.error });
+    }
+    const shared = await runShare(zipped.zipPath, "wechat");
+    if (!shared.ok) {
+      return json(500, { ok: false, error: shared.error });
+    }
+    return json(200, {
+      ok: true,
+      mode,
+      path: targetPath,
+      sharedPath: zipped.zipPath,
+      zipped: true,
+      zipName: zipped.zipName,
+    });
+  }
+
+  const shared = await runShare(targetPath, mode);
+  if (!shared.ok) {
+    return json(500, { ok: false, error: shared.error });
+  }
+  return json(200, {
+    ok: true,
+    mode,
+    path: targetPath,
+    sharedPath: targetPath,
+    zipped: false,
+  });
 }
 
 const GREETING_ONLY_RE = /^(?:你好|您好|hi|hello|hey|在吗|在不在|哈喽|早上好|下午好|晚上好|测试|test)[!！?？。\s]*$/i;
@@ -3063,6 +3179,7 @@ function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspa
     { kind: "exact", path: "/plugins/finder-reveal/watch", handler: guardDshRouteHandler(connection, (req, res) => handleWatchRequest(req, res)) },
     { kind: "exact", path: "/plugins/finder-reveal/mesh-inspect", handler: guardDshRouteHandler(connection, (req, res) => handleMeshInspectRequest(req, res)) },
     { kind: "exact", path: "/plugins/finder-reveal/zip", handler: guardDshRouteHandler(connection, (req, res) => void handleZipRequest(req, res)) },
+    { kind: "exact", path: "/plugins/finder-reveal/share", handler: guardDshRouteHandler(connection, (req, res) => void handleShareRequest(req, res)) },
     { kind: "exact", path: "/plugins/finder-reveal/diag/composer", handler: guardDshRouteHandler(connection, (req, res) => void handleComposerDiagRequest(req, res)) },
     {
       kind: "exact",

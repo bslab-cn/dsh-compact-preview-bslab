@@ -1,8 +1,8 @@
-# BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.4)
+# BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.5)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
-> **v1.3.4 Highlights**: Merges the Banana Canvas open entry into the unified image context menu without conflicting inside the canvas, and refreshes bilingual documentation and marketplace metadata.
+> **v1.3.5 Highlights**: Adds native macOS WeChat Share, System Share Picker, and Copy File (`⌘V` paste into WeChat) actions to the right-click menu and all preview modal toolbars, automatically zipping folders in an isolated temp directory when sharing to WeChat.
 >
 > **All-in-one Workspace, Sidebar, Preview & Auto-Compact Power-Pack for DeepSeek Harness (DSH) & DSH Go** — zero core patches, survives official upgrades.
 
@@ -17,7 +17,7 @@
 | **Composer Auto `/compact` (65%)** | Context bloat slows models down and wastes tokens | One-tap `⚡ Compact`, smart 65% sweet-spot auto-compact (auto-yields when managed by `dsh-agy-link`), plus quick buttons for `/plan`, `/goal`, `/md` |
 | **Live-Reload HTML Error Canvas** | Manual reloads and copy-pasting stack traces | Full-height live-reload HTML preview with automatic `window.onerror` / `unhandledrejection` capture and one-click send-stack-to-model fix |
 | **Zero-Dependency 3D (STL / 3MF) Preview** | Finding mesh defects only after opening a slicer | Pure frontend binary/ASCII STL & 3MF inspector with watertight/manifold check, build-plate fit check, and interactive 360° / quad-view |
-| **Finder Reveal, ZIP Export & Media Preview** | Opening folders or external players for every artifact | Codex-style right-click menu (Reveal in Finder, Open in Default App, ZIP export via `ditto`, Copy Path), Range-206 audio/video player, and 16 Office formats direct open |
+| **Finder Reveal, ZIP Export & Native Share** | Opening folders or external players for every artifact | Codex-style right-click menu (Send to WeChat, System Share, Copy File, Reveal in Finder, Open in Default App, ZIP export via `ditto`, Copy Path), auto-ZIP folders for WeChat in temp storage, Range-206 audio/video player, and 16 Office formats direct open |
 | **Zero-Scroll Markdown Cards & Auto Titles** | Horizontal scrolling on wide tables and truncated thread titles | Auto-wraps tables, converts 4+ column tables into clean vertical cards, auto-summarizes thread titles (`/title`), and syncs with **DSH Go** via Native Plugin Protocol v1 |
 
 ---
@@ -47,6 +47,11 @@ npm test
 ```
 
 ## Changelog
+
+### v1.3.5
+- Added native macOS sharing bridge (`macos-share.swift` + `share-bridge.js`) supporting Send to WeChat, System Share Picker (WeChat/QQ/AirDrop), and Copy File (`⌘V` paste into WeChat) with `pluginkit` check and JXA fallback.
+- Added quick share buttons to the context menu and all four preview modal toolbars (`web`, `image`, `model3d`, `video`/`audio`) with wrap-safe responsive layout.
+- Automatically zips directories into an isolated temp directory (with 24h stale cleanup) when sharing folders to WeChat, and added the guarded `/plugins/finder-reveal/share` endpoint.
 
 ### v1.3.4
 - Merged the Banana Canvas open entry into the unified image context menu while excluding right-click conflicts inside the canvas.

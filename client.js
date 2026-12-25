@@ -76,6 +76,11 @@ window.__ModuleLoader__.load({
 #${MENU_ID} button.dfr-item:hover {
   background: var(--dsw-alias-bg-hover, rgba(127, 127, 127, 0.18));
 }
+#${MENU_ID} .dfr-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(127, 127, 127, 0.2);
+}
 #${TOAST_ID} {
   position: fixed;
   right: 18px;
@@ -158,8 +163,9 @@ window.__ModuleLoader__.load({
 }
 #${MODAL_ID} .dfr-modal-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 10px 14px;
   border-bottom: 1px solid rgba(127, 127, 127, 0.22);
   color: var(--dsw-alias-text-primary, #f4f4f5);
@@ -167,7 +173,7 @@ window.__ModuleLoader__.load({
   font-size: 13px;
 }
 #${MODAL_ID} .dfr-modal-title {
-  flex: 1;
+  flex: 1 1 180px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -181,6 +187,8 @@ window.__ModuleLoader__.load({
   border-radius: 7px;
   padding: 5px 10px;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 #${MODAL_ID} .dfr-modal-btn:hover {
@@ -1164,6 +1172,31 @@ table[data-dfr-table="1"] code {
       }
     }
 
+    async function sharePath(filePath, mode = "wechat") {
+      if (mode === "wechat") showToast("正在调起微信转发…");
+      const qs = `path=${encodeURIComponent(filePath)}&mode=${encodeURIComponent(mode)}`;
+      const url = `${getApiOrigin()}/plugins/finder-reveal/share?${qs}`;
+      try {
+        const res = await fetch(url, { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          showToast(data.error || `分享失败（HTTP ${res.status}）`);
+          return;
+        }
+        if (mode === "copy-file") {
+          showToast("已复制文件，切到微信按 ⌘V 即可直接发送");
+        } else if (mode === "wechat" && data.zipped) {
+          showToast(`已自动打包 ${data.zipName || "ZIP"}，请在微信弹窗选择联系人`);
+        } else if (mode === "wechat") {
+          showToast("已调起微信转发，请选择联系人");
+        } else {
+          showToast("已打开系统分享菜单");
+        }
+      } catch (err) {
+        showToast(`分享失败：${String(err)}`);
+      }
+    }
+
     function isVisibleInput(el) {
       if (!el || el.disabled || el.readOnly) return false;
       const rect = el.getBoundingClientRect();
@@ -1703,6 +1736,12 @@ table[data-dfr-table="1"] code {
       const viewUrl = `${getApiOrigin()}/plugins/finder-reveal/view?path=${encodeURIComponent(filePath)}`;
       bar.appendChild(title);
 
+      const appendShareBtns = () => {
+        bar.appendChild(mkBtn("💬 发微信", () => void sharePath(filePath, "wechat")));
+        bar.appendChild(mkBtn("↗️ 分享", () => void sharePath(filePath, "system")));
+        bar.appendChild(mkBtn("📎 复制文件", () => void sharePath(filePath, "copy-file")));
+      };
+
       let mediaEl = null;
       const modalDisposers = [];
       if (kind === "video" || kind === "audio") {
@@ -1747,6 +1786,7 @@ table[data-dfr-table="1"] code {
           a.click();
         }));
         bar.appendChild(mkBtn("↗️ 浏览器打开", () => void openPath(filePath, false)));
+        appendShareBtns();
         bar.appendChild(mkBtn("📂 在 Finder 中显示", () => void openPath(filePath, true)));
         bar.appendChild(mkBtn("✕ 关闭", dismissPreviewModal));
         box.appendChild(bar);
@@ -1803,6 +1843,7 @@ table[data-dfr-table="1"] code {
           a.click();
         }));
         bar.appendChild(mkBtn("↗️ 系统打开", () => void openPath(filePath, false, { expectFile: true })));
+        appendShareBtns();
         bar.appendChild(mkBtn("📂 在 Finder 中显示", () => void openPath(filePath, true)));
         bar.appendChild(mkBtn("✕ 关闭", dismissPreviewModal));
         box.appendChild(bar);
@@ -1834,12 +1875,14 @@ table[data-dfr-table="1"] code {
         stage.style.cssText = "display:flex;flex-direction:column;flex:1;min-height:0;";
         const dispose3d = mountInteractive3dViewer(stage, filePath, bar, mkBtn);
         modalDisposers.push(dispose3d);
+        appendShareBtns();
         bar.appendChild(mkBtn("📂 在 Finder 中显示", () => void openPath(filePath, true)));
         bar.appendChild(mkBtn("✕ 关闭", dismissPreviewModal));
         box.appendChild(bar);
         box.appendChild(stage);
       } else {
         bar.appendChild(mkBtn("↗️ 默认应用打开", () => void openPath(filePath, false)));
+        appendShareBtns();
         bar.appendChild(mkBtn("📂 在 Finder 中显示", () => void openPath(filePath, true)));
         bar.appendChild(mkBtn("✕ 关闭", dismissPreviewModal));
         box.appendChild(bar);
@@ -1902,6 +1945,20 @@ table[data-dfr-table="1"] code {
               },
             ]
           : []),
+        ...(kind || bananaOpen ? [{ sep: true }] : []),
+        {
+          label: "💬 发送到微信",
+          action: () => void sharePath(filePath, "wechat"),
+        },
+        {
+          label: "↗️ 系统分享（微信/QQ/隔空投送）",
+          action: () => void sharePath(filePath, "system"),
+        },
+        {
+          label: "📎 复制文件（微信 ⌘V 直贴）",
+          action: () => void sharePath(filePath, "copy-file"),
+        },
+        { sep: true },
         {
           label: "📂 在 Finder 中显示",
           action: () => void openPath(filePath, true),
@@ -1928,6 +1985,12 @@ table[data-dfr-table="1"] code {
       ];
 
       for (const item of items) {
+        if (item.sep) {
+          const sep = document.createElement("div");
+          sep.className = "dfr-sep";
+          menu.appendChild(sep);
+          continue;
+        }
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "dfr-item";
@@ -5405,6 +5468,9 @@ table[data-dfr-table="1"] code {
     exports.enhanceMarkdownTables = enhanceMarkdownTables;
     exports.classifyMutationBatch = classifyMutationBatch;
     exports.isPluginOwnedNode = isPluginOwnedNode;
+    exports.showContextMenu = showContextMenu;
+    exports.showPreviewModal = showPreviewModal;
+    exports.sharePath = sharePath;
     return module.exports;
   },
 });

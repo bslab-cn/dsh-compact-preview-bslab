@@ -22,6 +22,7 @@ import {
   handleAutoPinsRequest,
   handleComposerDiagRequest,
   handleOpenRequest,
+  handleShareRequest,
   handleViewRequest,
   handleWorkspacePinsRequest,
   handleZipRequest,
@@ -32,6 +33,16 @@ import {
   writePinnedWorkspaceIds,
   writeWorkspacePinState,
 } from "./index.js";
+import {
+  SHARE_MODES,
+  WECHAT_SHARE_EXTENSION_ID,
+  cleanupExpiredShareTempDirs,
+  computeShareBinaryPath,
+  createShareZipForDirectory,
+  defaultRunShare,
+  ensureMacShareBinary,
+  ensureWeChatShareExtensionEnabled,
+} from "./share-bridge.js";
 
 test("预览命令与路由按宿主交接，卸载顺序和重复加载不影响其他宿主", async () => {
   const second = await import("./index.js?reload");
@@ -2349,4 +2360,400 @@ test("待回复与审批按 callId 集合清理，失败审批被捕获且取消
     assert.equal(retried.ok, true);
     assert.equal(pinned.has("s"), false);
   } finally { rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("handleShareRequest 校验方法、Origin、模式、存在性及敏感路径/软链逃逸拦截", async () => {
+  const mockRes = () => {
+    let status = 0;
+    let body = "";
+    return {
+      writeHead(code) { status = code; },
+      end(chunk) { body = String(chunk || ""); },
+      get status() { return status; },
+      get json() { return JSON.parse(body); },
+    };
+  };
+
+  let called = 0;
+  const runShare = async () => { called += 1; return { ok: true }; };
+
+  const rMethod = mockRes();
+  await handleShareRequest({ method: "GET", url: "/plugins/finder-reveal/share?path=/tmp/a.txt", headers: {} }, rMethod, { runShare });
+  assert.equal(rMethod.status, 405);
+
+  const rOrigin = mockRes();
+  await handleShareRequest({ method: "POST", url: "/plugins/finder-reveal/share?path=/tmp/a.txt", headers: { origin: "https://evil.example" } }, rOrigin, { runShare });
+  assert.equal(rOrigin.status, 403);
+
+  const rNullOrigin = mockRes();
+  await handleShareRequest({ method: "POST", url: "/plugins/finder-reveal/share?path=/tmp/a.txt", headers: { origin: "null" } }, rNullOrigin, { runShare });
+  assert.equal(rNullOrigin.status, 403);
+
+  const rMode = mockRes();
+  await handleShareRequest({ method: "POST", url: "/plugins/finder-reveal/share?path=/tmp/a.txt&mode=unknown", headers: {} }, rMode, { runShare });
+  assert.equal(rMode.status, 400);
+
+  const rEmpty = mockRes();
+  await handleShareRequest({ method: "POST", url: "/plugins/finder-reveal/share?mode=wechat", headers: {} }, rEmpty, { runShare });
+  assert.equal(rEmpty.status, 400);
+
+  const rMissing = mockRes();
+  await handleShareRequest({ method: "POST", url: "/plugins/finder-reveal/share?path=/Users/demo/nope.txt&mode=wechat", headers: {} }, rMissing, {
+    exists: () => false,
+    runShare,
+  });
+  assert.equal(rMissing.status, 404);
+
+  const rSecret = mockRes();
+  const secretPath = join(homedir(), ".ssh", "id_ed25519");
+  await handleShareRequest({ method: "POST", url: `/plugins/finder-reveal/share?path=${encodeURIComponent(secretPath)}&mode=wechat`, headers: {} }, rSecret, {
+    exists: () => true,
+    stat: () => ({ isDirectory: () => false }),
+    runShare,
+  });
+  assert.equal(rSecret.status, 403);
+
+  const rSymlink = mockRes();
+  await handleShareRequest({ method: "POST", url: "/plugins/finder-reveal/share?path=%2FUsers%2Fdemo%2Fbenign.txt&mode=wechat", headers: {} }, rSymlink, {
+    exists: () => true,
+    stat: () => ({ isDirectory: () => false }),
+    lstat: () => ({ isSymbolicLink: () => true }),
+    realpath: () => secretPath,
+    runShare,
+  });
+  assert.equal(rSymlink.status, 403);
+  assert.equal(called, 0);
+});
+
+test("handleShareRequest 支持普通文件三种模式分发，且文件夹发微信自动打包至临时目录不污染源目录", async () => {
+  const mockRes = () => {
+    let status = 0;
+    let body = "";
+    return {
+      writeHead(code) { status = code; },
+      end(chunk) { body = String(chunk || ""); },
+      get status() { return status; },
+      get json() { return JSON.parse(body); },
+    };
+  };
+
+  const calls = [];
+  for (const mode of SHARE_MODES) {
+    const res = mockRes();
+    await handleShareRequest(
+      { method: "POST", url: `/plugins/finder-reveal/share?path=%2FUsers%2Fdemo%2Freport.pdf&mode=${mode}`, headers: { origin: "http://127.0.0.1:3000" } },
+      res,
+      {
+        exists: () => true,
+        stat: () => ({ isDirectory: () => false }),
+        runShare: async (p, m) => { calls.push({ p, m }); return { ok: true, mode: m }; },
+      },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.mode, mode);
+    assert.equal(res.json.zipped, false);
+    assert.equal(res.json.sharedPath, "/Users/demo/report.pdf");
+  }
+  assert.deepEqual(calls, [
+    { p: "/Users/demo/report.pdf", m: "wechat" },
+    { p: "/Users/demo/report.pdf", m: "system" },
+    { p: "/Users/demo/report.pdf", m: "copy-file" },
+  ]);
+
+  const sandbox = mkdtempSync(join(tmpdir(), "dsh-share-test-"));
+  try {
+    const srcDir = join(sandbox, "项目文档");
+    const tempBase = join(sandbox, "share-tmp");
+    const staleDir = join(tempBase, "old-task");
+    const { mkdirSync, readdirSync, existsSync, utimesSync } = await import("node:fs");
+    mkdirSync(srcDir, { recursive: true });
+    mkdirSync(staleDir, { recursive: true });
+    utimesSync(staleDir, new Date(0), new Date(0));
+    writeFileSync(join(srcDir, "说明.txt"), "hello", "utf8");
+
+    const zipCalls = [];
+    const shareCalls = [];
+    const res = mockRes();
+    await handleShareRequest(
+      { method: "POST", url: `/plugins/finder-reveal/share?path=${encodeURIComponent(srcDir)}&mode=wechat`, headers: {} },
+      res,
+      {
+        tempBaseDir: tempBase,
+        now: 1700000000000,
+        runZip: async (from, to) => {
+          zipCalls.push({ from, to });
+          writeFileSync(to, "PKmock");
+          return { ok: true };
+        },
+        runShare: async (p, m) => {
+          shareCalls.push({ p, m });
+          return { ok: true, mode: m };
+        },
+      },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.zipped, true);
+    assert.equal(res.json.zipName, "项目文档.zip");
+    assert.equal(zipCalls.length, 1);
+    assert.ok(res.json.sharedPath.startsWith(tempBase));
+    assert.ok(res.json.sharedPath.endsWith("项目文档.zip"));
+    assert.deepEqual(shareCalls, [{ p: res.json.sharedPath, m: "wechat" }]);
+    assert.deepEqual(readdirSync(srcDir), ["说明.txt"]);
+    assert.equal(existsSync(staleDir), false);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("mountFinderRoutes 将 /plugins/finder-reveal/share 挂入连接准入闸门", async () => {
+  const routes = new Map();
+  let admitted = false;
+  const services = {
+    webServer: { register: (def) => { routes.set(def.path, def); return () => routes.delete(def.path); } },
+    commands: { register: () => () => {}, list: () => [] },
+    connection: { requestRejection: () => (admitted ? undefined : 401) },
+  };
+  const cleanups = [];
+  apply({
+    ...services,
+    get: (k) => services[k],
+    effect: (fn) => { const off = fn(); if (typeof off === "function") cleanups.push(off); },
+  });
+  try {
+    const shareRoute = routes.get("/plugins/finder-reveal/share");
+    assert.ok(shareRoute, "share route should be registered");
+    assert.equal(shareRoute.kind, "exact");
+    let status = 0;
+    const res = { writeHead: (c) => { status = c; }, end: () => {} };
+    await shareRoute.handler({ method: "POST", url: "/plugins/finder-reveal/share?path=/tmp/x", headers: {} }, res);
+    assert.equal(status, 401);
+  } finally {
+    for (const off of cleanups.reverse()) off();
+  }
+});
+
+test("share-bridge 哈希缓存稳定性、过期临时目录清理与微信扩展检测 mock", async () => {
+  const srcContent = Buffer.from("print(\"hello\")");
+  const a = computeShareBinaryPath("/fake/macos-share.swift", "/tmp/cache-a", { readFile: () => srcContent });
+  const b = computeShareBinaryPath("/fake/macos-share.swift", "/tmp/cache-a", { readFile: () => srcContent });
+  const c = computeShareBinaryPath("/fake/macos-share.swift", "/tmp/cache-a", { readFile: () => Buffer.from("changed") });
+  assert.equal(a.hash.length, 12);
+  assert.equal(a.binPath, b.binPath);
+  assert.notEqual(a.binPath, c.binPath);
+
+  const built = [];
+  const cached = await ensureMacShareBinary({
+    swiftSourcePath: "/fake/macos-share.swift",
+    cacheDir: "/tmp/cache-a",
+    readFile: () => srcContent,
+    exists: (p) => p === a.binPath,
+    execFileFn: (...args) => { built.push(args); },
+  });
+  assert.equal(cached.ok, true);
+  assert.equal(cached.cached, true);
+  assert.equal(built.length, 0);
+
+  let failBuildUnlinked = "";
+  const failedBuild = await ensureMacShareBinary({
+    swiftSourcePath: "/fake/macos-share.swift",
+    cacheDir: "/tmp/cache-miss",
+    readFile: () => srcContent,
+    exists: () => false,
+    mkdir: () => {},
+    unlink: (p) => { failBuildUnlinked = p; },
+    execFileFn: (_cmd, _args, _opts, cb) => cb(new Error("no swiftc"), "", "swiftc missing"),
+  });
+  assert.equal(failedBuild.ok, false);
+  assert.equal(failedBuild.fallbackJxa, true);
+  assert.ok(failBuildUnlinked.endsWith(".tmp"));
+
+  const removed = [];
+  const count = cleanupExpiredShareTempDirs("/tmp/share-base", {
+    exists: () => true,
+    readdir: () => ["expired", "fresh", "file.txt"],
+    stat: (p) => ({
+      isDirectory: () => !p.endsWith("file.txt"),
+      mtimeMs: p.endsWith("expired") ? 0 : 10_000,
+    }),
+    rm: (p) => removed.push(p),
+    maxAgeMs: 5_000,
+    now: 10_500,
+  });
+  assert.equal(count, 1);
+  assert.deepEqual(removed, ["/tmp/share-base/expired"]);
+
+  const notInstalled = await ensureWeChatShareExtensionEnabled({ exists: () => false });
+  assert.equal(notInstalled.ok, false);
+  assert.ok(notInstalled.error.includes("WeChat.app"));
+
+  const cmds = [];
+  const enabledOk = await ensureWeChatShareExtensionEnabled({
+    exists: () => true,
+    execFileFn: (cmd, args, _opts, cb) => {
+      cmds.push([cmd, ...args]);
+      if (args[0] === "-m") cb(null, `-    ${WECHAT_SHARE_EXTENSION_ID}(1.0)\n`, "");
+      else cb(null, "", "");
+    },
+  });
+  assert.equal(enabledOk.ok, true);
+  assert.equal(enabledOk.enabledNow, true);
+  assert.deepEqual(cmds, [
+    ["pluginkit", "-m", "-i", WECHAT_SHARE_EXTENSION_ID],
+    ["pluginkit", "-e", "use", "-i", WECHAT_SHARE_EXTENSION_ID],
+  ]);
+
+  const already = await ensureWeChatShareExtensionEnabled({
+    exists: () => true,
+    execFileFn: (_cmd, _args, _opts, cb) => cb(null, `+    ${WECHAT_SHARE_EXTENSION_ID}(1.0)\n`, ""),
+  });
+  assert.equal(already.ok, true);
+  assert.equal(already.alreadyEnabled, true);
+
+  const nonDarwin = await defaultRunShare("/tmp/a.txt", "wechat", { platform: "linux" });
+  assert.equal(nonDarwin.ok, false);
+  assert.ok(nonDarwin.error.includes("macOS"));
+});
+
+test("createShareZipForDirectory 在独立临时目录生成干净 ZIP 名并在失败时回滚", async () => {
+  const mkDirs = [];
+  const removed = [];
+  const okRes = await createShareZipForDirectory("/Users/demo/方案资料", {
+    tempBaseDir: "/tmp/dfr-share",
+    exists: () => false,
+    mkdir: (p) => mkDirs.push(p),
+    rm: (p) => removed.push(p),
+    now: 42,
+    runZip: async (_src, zipPath) => {
+      assert.ok(zipPath.endsWith("/方案资料.zip"));
+      return { ok: true };
+    },
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.zipName, "方案资料.zip");
+  assert.equal(mkDirs.length, 1);
+  assert.equal(removed.length, 0);
+
+  const failRes = await createShareZipForDirectory("/Users/demo/坏目录", {
+    tempBaseDir: "/tmp/dfr-share",
+    exists: () => false,
+    mkdir: () => {},
+    rm: (p) => removed.push(p),
+    now: 43,
+    runZip: async () => ({ ok: false, error: "disk full" }),
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(removed.length, 1);
+});
+
+test("client.js 右键菜单与四类预览顶栏均挂载发微信/系统分享/复制文件入口", async () => {
+  const src = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  const vm = await import("node:vm");
+  let loaded = null;
+  const makeEl = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: "",
+      className: "",
+      textContent: "",
+      title: "",
+      src: "",
+      style: {},
+      attributes: {},
+      children: [],
+      listeners: new Map(),
+      classList: {
+        set: new Set(),
+        toggle(k, force) { if (force ?? !this.set.has(k)) this.set.add(k); else this.set.delete(k); },
+      },
+      appendChild(child) { this.children.push(child); return child; },
+      setAttribute(k, v) { this.attributes[k] = v; },
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      },
+      removeEventListener() {},
+      remove() {
+        const idx = bodyChildren.indexOf(this);
+        if (idx >= 0) bodyChildren.splice(idx, 1);
+      },
+      getBoundingClientRect() { return { width: 220, height: 240 }; },
+      getContext() { return null; },
+      click() {
+        for (const fn of this.listeners.get("click") || []) fn({ preventDefault() {}, stopPropagation() {} });
+      },
+    };
+    return el;
+  };
+  const bodyChildren = [];
+  const doc = {
+    body: { appendChild(el) { bodyChildren.push(el); return el; } },
+    createElement: makeEl,
+    getElementById(id) { return bodyChildren.find((el) => el.id === id) || null; },
+    head: { appendChild() {} },
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+  };
+  const fetchCalls = [];
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    location: { origin: "http://127.0.0.1:4321" },
+    addEventListener() {},
+    removeEventListener() {},
+    __ModuleLoader__: { load(m) { loaded = m; } },
+    __dshBananaCanvasOpenImage: () => {},
+  };
+  const sandbox = {
+    window: win,
+    document: doc,
+    navigator: { clipboard: { writeText: async () => {} } },
+    location: win.location,
+    URL,
+    EventSource: undefined,
+    AbortController,
+    setTimeout: (fn) => { if (typeof fn === "function") return 1; return 1; },
+    clearTimeout() {},
+    fetch: async (url, opts) => {
+      fetchCalls.push({ url, opts });
+      return { ok: true, status: 200, json: async () => ({ ok: true, zipped: false }) };
+    },
+  };
+  vm.runInNewContext(src, sandbox);
+  const mod = loaded.factory(() => ({}));
+
+  mod.showContextMenu(10, 20, "/Users/demo/图.png");
+  const menu = doc.getElementById("dsh-finder-reveal-menu");
+  assert.ok(menu);
+  const menuLabels = menu.children.map((c) => c.textContent).filter(Boolean);
+  assert.ok(menuLabels.some((t) => t.includes("Banana")));
+  assert.ok(menuLabels.some((t) => t.includes("发送到微信")));
+  assert.ok(menuLabels.some((t) => t.includes("系统分享")));
+  assert.ok(menuLabels.some((t) => t.includes("复制文件")));
+  assert.ok(menuLabels.some((t) => t.includes("在 Finder 中显示")));
+  assert.ok(menuLabels.some((t) => t.includes("用默认应用打开")));
+  assert.ok(menuLabels.some((t) => t.includes("打包为 ZIP")));
+  assert.ok(menuLabels.some((t) => t.includes("复制完整路径")));
+  assert.ok(menu.children.some((c) => c.className === "dfr-sep"));
+
+  const wechatBtn = menu.children.find((c) => c.textContent.includes("发送到微信"));
+  wechatBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(fetchCalls.some((c) => c.url.includes("/plugins/finder-reveal/share?") && c.url.includes("mode=wechat") && c.opts?.method === "POST"));
+
+  for (const path of ["/Users/demo/a.html", "/Users/demo/a.png", "/Users/demo/a.stl", "/Users/demo/a.mp4", "/Users/demo/a.mp3"]) {
+    mod.showPreviewModal(path);
+    const modal = doc.getElementById("dsh-finder-reveal-preview-modal");
+    assert.ok(modal, path);
+    const box = modal.children[0];
+    const bar = box.children.find((c) => c.className === "dfr-modal-bar");
+    assert.ok(bar, path);
+    const barLabels = bar.children.map((c) => c.textContent);
+    assert.ok(barLabels.includes("💬 发微信"), path);
+    assert.ok(barLabels.includes("↗️ 分享"), path);
+    assert.ok(barLabels.includes("📎 复制文件"), path);
+  }
 });
