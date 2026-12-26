@@ -2620,6 +2620,52 @@ export async function handleWorkspacePinsRequest(
   }
 }
 
+/**
+ * Pure handler for the `/wspin` machine-sync slash command used by mobile clients.
+ */
+export async function executeWspinCommand(
+  rawInput,
+  {
+    workspaceRegistry = null,
+    storeFile = DEFAULT_PINNED_WORKSPACES_FILE,
+  } = {},
+) {
+  const parts = String(rawInput ?? "").trim().split(/\s+/).filter(Boolean);
+  const sub = (parts[0] || "state").toLowerCase();
+
+  if (sub === "state") {
+    const saved = readWorkspacePinState(storeFile);
+    const list = typeof workspaceRegistry?.list === "function" ? workspaceRegistry.list() : null;
+    const validIds = Array.isArray(list) && list.length > 0
+      ? new Set(list.map((w) => String(w?.id ?? w?.workspaceId ?? "").trim()).filter(Boolean))
+      : null;
+    const validPinned = validIds ? saved.pinnedIds.filter((id) => validIds.has(id)) : saved.pinnedIds;
+    const validArchived = validIds ? saved.archivedIds.filter((id) => validIds.has(id)) : saved.archivedIds;
+    return {
+      kind: "success",
+      text: JSON.stringify({ ok: true, pinnedIds: validPinned, archivedIds: validArchived }),
+    };
+  }
+
+  if (sub === "act") {
+    const action = (parts[1] || "").toLowerCase();
+    const targetId = (parts[2] || "").trim();
+    if (action !== "reconcile" && !targetId) {
+      return { kind: "error", text: JSON.stringify({ ok: false, error: "缺少 workspaceId 参数" }) };
+    }
+    if (!workspaceRegistry || typeof workspaceRegistry.list !== "function") {
+      return { kind: "error", text: JSON.stringify({ ok: false, error: "工作区服务未挂载" }) };
+    }
+    const res = await applyWorkspacePinAction({ workspaceRegistry, targetId, action, storeFile });
+    if (!res.ok) {
+      return { kind: "error", text: res.error || "操作失败" };
+    }
+    return { kind: "success", text: JSON.stringify(res) };
+  }
+
+  return { kind: "error", text: "不支持的 wspin 子命令" };
+}
+
 const DEFAULT_AUTO_PINNED_SESSIONS_FILE = join(homedir(), ".dsh", "storages", "auto-pinned-sessions.json");
 const QUESTION_TOOL_RE = /^(?:ask_user_question|ask_question|request_user_input|exit_plan_mode|user_question)$/i;
 const CANCELLED_TURN_REASONS = new Set(["cancelled", "canceled", "aborted", "interrupted", "user_cancelled", "user_aborted"]);
@@ -3598,17 +3644,34 @@ export function apply(ctx, config = {}) {
                 ? "unpin"
                 : subCmd === "on" || subCmd === "pin"
                   ? "pin"
-                  : "toggle";
+                  : subCmd === "bottom" || subCmd === "sink" || subCmd === "archive"
+                    ? "archive"
+                    : subCmd === "unarchive" || subCmd === "unsink" || subCmd === "unbottom"
+                      ? "unarchive"
+                      : "toggle";
           const res = await applyWorkspacePinAction({ workspaceRegistry: registry, targetId, action });
           if (!res.ok) return fail(`项目置顶操作失败：${res.error || "未知错误"}`);
           const label = res.title || targetWs.title || basenameOfPath(targetWs.path) || targetId;
           if (action === "move-top") return ok(`已将置顶项目 **${label}** 移到最顶（第 1 位）。`);
+          if (action === "archive") return ok(`已封板沉底项目 **${label}**。`);
+          if (action === "unarchive") return ok(`已取消封板项目 **${label}**。`);
           return ok(
             res.pinned
               ? `已置顶项目 **${label}**（当前已固定在左侧项目列表顶部，重启不丢）。`
               : `已取消置顶项目 **${label}**。`,
           );
         },
+      },
+    ]);
+    registerPreviewGroup(ctx, commandsSvc, "wspin", [
+      {
+        name: "wspin",
+        description: "供移动端同步工作区置顶与封板沉底状态（JSON 接口）",
+        input: { hint: "state | act <pin|move-top|unpin|archive|move-bottom|unarchive|toggle|toggle-archive|reconcile> [workspaceId]" },
+        handler: async (invocation) =>
+          executeWspinCommand(invocation?.rawInput ?? invocation?.input ?? "", {
+            workspaceRegistry: safeCtxGet(ctx, "workspaceRegistry"),
+          }),
       },
     ]);
     registerPreviewGroup(ctx, commandsSvc, "autopin", [

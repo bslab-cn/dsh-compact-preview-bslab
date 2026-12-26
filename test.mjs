@@ -14,6 +14,7 @@ import {
   computeWorkspacePinOperation,
   computeWorkspaceReconcileMoves,
   createSessionAutoPinController,
+  executeWspinCommand,
   extractSessionDialogSnippet,
   fallbackSummarizeTitle,
   forwardCompactCommand,
@@ -3175,4 +3176,154 @@ test("createAdaptiveWatchdog 健康连续 3 次退避至 6000ms，异常/唤醒�
   wd.wake(true);
   assert.equal(scheduled.size, 0);
   assert.equal(tickCount, countBeforeDispose);
+});
+
+test("executeWspinCommand 支持 state 过滤与三段式置顶/普通/沉底操作及错误校验", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dfr-wspin-"));
+  const storeFile = join(dir, "workspace-pins.json");
+  try {
+    let order = ["ws-a", "ws-b", "ws-c", "ws-d"];
+    const meta = new Map([
+      ["ws-a", { id: "ws-a", title: "项目A", path: "/work/a" }],
+      ["ws-b", { id: "ws-b", title: "项目B", path: "/work/b" }],
+      ["ws-c", { id: "ws-c", title: "项目C", path: "/work/c" }],
+      ["ws-d", { id: "ws-d", title: "项目D", path: "/work/d" }],
+    ]);
+    const insertCalls = [];
+    const workspaceRegistry = {
+      list: () => order.map((id) => meta.get(id)),
+      insertBefore: async (id, beforeId) => {
+        insertCalls.push(beforeId === undefined ? { id } : { id, beforeId });
+        const without = order.filter((x) => x !== id);
+        const at = beforeId === undefined ? without.length : without.indexOf(beforeId);
+        order = [...without.slice(0, at), id, ...without.slice(at)];
+      },
+    };
+
+    // 预先写入含失效 ID 的状态，state 应过滤不存在的 workspaceId
+    writeWorkspacePinState(
+      { pinnedIds: ["ws-c", "ws-gone"], archivedIds: ["ws-b", "ws-deleted"] },
+      storeFile,
+    );
+    const s0 = await executeWspinCommand("state", { workspaceRegistry, storeFile });
+    assert.equal(s0.kind, "success");
+    assert.deepEqual(JSON.parse(s0.text), {
+      ok: true,
+      pinnedIds: ["ws-c"],
+      archivedIds: ["ws-b"],
+    });
+
+    // reconcile 应把置顶排到最顶、沉底排到最底、保留普通相对顺序
+    insertCalls.length = 0;
+    const rec = await executeWspinCommand("act reconcile", { workspaceRegistry, storeFile });
+    assert.equal(rec.kind, "success");
+    const recJson = JSON.parse(rec.text);
+    assert.equal(recJson.ok, true);
+    assert.deepEqual(recJson.pinnedIds, ["ws-c"]);
+    assert.deepEqual(recJson.archivedIds, ["ws-b"]);
+    assert.deepEqual(order, ["ws-c", "ws-a", "ws-d", "ws-b"]);
+    assert.ok(insertCalls.length > 0);
+    assert.deepEqual(recJson.moves, insertCalls);
+
+    // act pin ws-d -> 置顶到最顶
+    insertCalls.length = 0;
+    const pinD = await executeWspinCommand("act pin ws-d", { workspaceRegistry, storeFile });
+    assert.equal(pinD.kind, "success");
+    const pinDJson = JSON.parse(pinD.text);
+    assert.equal(pinDJson.pinned, true);
+    assert.equal(pinDJson.archived, false);
+    assert.deepEqual(pinDJson.pinnedIds, ["ws-d", "ws-c"]);
+    assert.deepEqual(order, ["ws-d", "ws-c", "ws-a", "ws-b"]);
+    assert.deepEqual(pinDJson.moves, insertCalls);
+
+    // act move-top ws-c -> ws-c 移至置顶首位
+    const topC = await executeWspinCommand("act move-top ws-c", { workspaceRegistry, storeFile });
+    assert.equal(topC.kind, "success");
+    assert.deepEqual(JSON.parse(topC.text).pinnedIds, ["ws-c", "ws-d"]);
+    assert.deepEqual(order, ["ws-c", "ws-d", "ws-a", "ws-b"]);
+
+    // act unpin ws-c -> 回到普通区顶部
+    const unpinC = await executeWspinCommand("act unpin ws-c", { workspaceRegistry, storeFile });
+    assert.equal(unpinC.kind, "success");
+    const unpinCJson = JSON.parse(unpinC.text);
+    assert.equal(unpinCJson.pinned, false);
+    assert.equal(unpinCJson.archived, false);
+    assert.deepEqual(unpinCJson.pinnedIds, ["ws-d"]);
+    assert.deepEqual(order, ["ws-d", "ws-c", "ws-a", "ws-b"]);
+
+    // act archive ws-a -> 沉底到 archived 尾部
+    const archA = await executeWspinCommand("act archive ws-a", { workspaceRegistry, storeFile });
+    assert.equal(archA.kind, "success");
+    const archAJson = JSON.parse(archA.text);
+    assert.equal(archAJson.pinned, false);
+    assert.equal(archAJson.archived, true);
+    assert.deepEqual(archAJson.archivedIds, ["ws-b", "ws-a"]);
+    assert.deepEqual(order, ["ws-d", "ws-c", "ws-b", "ws-a"]);
+
+    // act move-bottom ws-b -> ws-b 移到 archived 最底
+    const botB = await executeWspinCommand("act move-bottom ws-b", { workspaceRegistry, storeFile });
+    assert.equal(botB.kind, "success");
+    assert.deepEqual(JSON.parse(botB.text).archivedIds, ["ws-a", "ws-b"]);
+    assert.deepEqual(order, ["ws-d", "ws-c", "ws-a", "ws-b"]);
+
+    // act unarchive ws-a -> 回到普通区顶部（紧跟置顶区 ws-d）
+    const unarchA = await executeWspinCommand("act unarchive ws-a", { workspaceRegistry, storeFile });
+    assert.equal(unarchA.kind, "success");
+    const unarchAJson = JSON.parse(unarchA.text);
+    assert.equal(unarchAJson.pinned, false);
+    assert.equal(unarchAJson.archived, false);
+    assert.deepEqual(unarchAJson.archivedIds, ["ws-b"]);
+    assert.deepEqual(order, ["ws-d", "ws-a", "ws-c", "ws-b"]);
+
+    // 缺 workspaceId 与未知子命令、未挂载服务、未知项目
+    const missingId = await executeWspinCommand("act pin", { workspaceRegistry, storeFile });
+    assert.equal(missingId.kind, "error");
+    assert.equal(JSON.parse(missingId.text).ok, false);
+
+    const unknownSub = await executeWspinCommand("bogus", { workspaceRegistry, storeFile });
+    assert.equal(unknownSub.kind, "error");
+
+    const noRegistry = await executeWspinCommand("act pin ws-a", { workspaceRegistry: null, storeFile });
+    assert.equal(noRegistry.kind, "error");
+    assert.equal(JSON.parse(noRegistry.text).ok, false);
+
+    const notFound = await executeWspinCommand("act pin ws-missing", { workspaceRegistry, storeFile });
+    assert.equal(notFound.kind, "error");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("apply 注册 /wspin 命令且保留 /pin 兼容", async () => {
+  const entries = new Map();
+  const cleanups = [];
+  const ctx = {
+    commands: {
+      list: () => [...entries.values()],
+      register(def) {
+        entries.set(def.name, def);
+        return () => entries.delete(def.name);
+      },
+    },
+    effect(fn) {
+      const off = fn();
+      if (typeof off === "function") cleanups.push(off);
+    },
+    get: (key) => (key === "commands" ? ctx.commands : undefined),
+  };
+  apply(ctx, { autoPinOnReply: false });
+  assert.ok(entries.has("pin"));
+  assert.ok(entries.has("wspin"));
+  assert.ok(entries.has("autopin"));
+
+  const wspin = entries.get("wspin");
+  const errMissing = await wspin.handler({ rawInput: "act pin" });
+  assert.equal(errMissing.kind, "error");
+  const errNoSvc = await wspin.handler({ rawInput: "act pin ws-a" });
+  assert.equal(errNoSvc.kind, "error");
+  const errSub = await wspin.handler({ rawInput: "unknown" });
+  assert.equal(errSub.kind, "error");
+
+  for (const cleanup of cleanups) cleanup();
+  assert.equal(entries.has("wspin"), false);
 });
