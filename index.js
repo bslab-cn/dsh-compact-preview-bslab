@@ -431,8 +431,9 @@ export function handleViewRequest(
     res.end(text);
   };
 
-  if ((req.method || "GET").toUpperCase() !== "GET") {
-    return sendText(405, "仅支持 GET 请求");
+  const method = (req.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    return sendText(405, "仅支持 GET/HEAD 请求");
   }
   if (!isAllowedOrigin(req)) {
     return sendText(403, "拒绝跨站访问");
@@ -476,6 +477,7 @@ export function handleViewRequest(
 
     if (isMedia) {
       const total = info.size;
+      const isHead = method === "HEAD";
       const rangeHeader = req.headers?.range;
       if (typeof rangeHeader === "string" && rangeHeader.startsWith("bytes=")) {
         const range = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
@@ -503,6 +505,10 @@ export function handleViewRequest(
           "Content-Length": String(end - start + 1),
           "Cache-Control": "no-store",
         });
+        if (isHead) {
+          res.end();
+          return;
+        }
         const rangeStream = createStream(realPath, { start, end });
         res.on?.("close", () => { try { rangeStream.destroy?.(); } catch {} });
         rangeStream.on?.("error", () => { try { rangeStream.destroy?.(); res.end?.(); } catch {} });
@@ -516,11 +522,18 @@ export function handleViewRequest(
         "Content-Length": String(total),
         "Cache-Control": "no-store",
       });
+      if (isHead) {
+        res.end();
+        return;
+      }
       const fullStream = createStream(realPath);
       res.on?.("close", () => { try { fullStream.destroy?.(); } catch {} });
       fullStream.on?.("error", () => { try { fullStream.destroy?.(); res.end?.(); } catch {} });
       fullStream.pipe(res);
       return;
+    }
+    if (method === "HEAD") {
+      return sendText(405, "仅支持 GET 请求");
     }
 
     const wantsDownload = parsedUrl.searchParams.get("download") === "1";

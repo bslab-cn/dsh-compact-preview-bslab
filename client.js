@@ -1889,7 +1889,12 @@ table[data-dfr-table="1"] code {
         const stage = document.createElement("div");
         stage.className = "dfr-media-stage";
         mediaEl = document.createElement(kind === "video" ? "video" : "audio");
-        mediaEl.src = viewUrl;
+        const directStreamUrl =
+          kind === "video" && typeof window !== "undefined" && typeof window.__dshVideoReviewStreamUrl === "function"
+            ? window.__dshVideoReviewStreamUrl(filePath)
+            : null;
+        mediaEl.src = directStreamUrl || viewUrl;
+        if (directStreamUrl) mediaEl.crossOrigin = "anonymous";
         mediaEl.controls = true;
         mediaEl.autoplay = true;
         mediaEl.playsInline = true;
@@ -1917,11 +1922,23 @@ table[data-dfr-table="1"] code {
       menu.appendChild(header);
 
       const kind = previewKindOf(filePath);
+      const videoReviewOpen =
+        kind === "video" && typeof window !== "undefined" && typeof window.__dshVideoReviewOpen === "function"
+          ? window.__dshVideoReviewOpen
+          : null;
       const bananaOpen =
         kind === "image" && typeof window !== "undefined" && typeof window.__dshBananaCanvasOpenImage === "function"
           ? window.__dshBananaCanvasOpenImage
           : null;
       const items = [
+        ...(videoReviewOpen
+          ? [
+              {
+                label: "🎬 独立窗审片（回拖/圈画/口播）",
+                action: () => videoReviewOpen(filePath),
+              },
+            ]
+          : []),
         ...(kind
           ? [
               {
@@ -5354,11 +5371,16 @@ table[data-dfr-table="1"] code {
           if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
           const filePath = resolveClickableFilePath(e.target);
           if (!filePath) return;
-          if (previewKindOf(filePath)) {
+          const kind = previewKindOf(filePath);
+          if (kind) {
             e.preventDefault();
             e.stopPropagation();
             if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
-            showPreviewModal(filePath);
+            if (kind === "video" && typeof window !== "undefined" && typeof window.__dshVideoReviewOpen === "function") {
+              window.__dshVideoReviewOpen(filePath);
+            } else {
+              showPreviewModal(filePath);
+            }
             return;
           }
           if (EXTERNAL_DOC_EXT_RE.test(filePath)) {
