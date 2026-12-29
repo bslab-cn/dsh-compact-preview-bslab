@@ -1053,6 +1053,62 @@ table[data-dfr-table="1"] code {
       return null;
     }
 
+    // Native Markdown file buttons already use the session's document viewer.
+    // Plain chat anchors can also have a plugin listener that launches an OS app.
+    function chatMarkdownTarget(el) {
+      const link = el?.closest?.("a[href]");
+      if (!link || link.hasAttribute("download") || !link.closest("[data-chat-flow], [data-conversation-scroll]")) return null;
+      const raw = link.getAttribute("href").trim();
+      let path = raw.split(/[?#]/, 1)[0].replace(/^file:\/\/(?:localhost)?(?=\/)/i, "");
+      const suffix = /:(\d+)(?::\d+|-\d+)?$/.exec(path);
+      if (suffix) path = path.slice(0, suffix.index);
+      try { path = decodeURIComponent(path); } catch { return null; }
+      if (!/\.(?:md|markdown)$/i.test(path) || /^[/\\]{2}|[\x00-\x1f\x7f]/.test(path)) return null;
+      if (/^[a-z][\w+.-]*:/i.test(path) && !/^[a-z]:[/\\]/i.test(path)) return null;
+      if (/^\/[a-z]:\//i.test(path)) path = path.slice(1);
+      const line = Number(/#L(\d+)(?:-L\d+)?$/i.exec(raw)?.[1] ?? suffix?.[1]);
+      return { path, line: Number.isSafeInteger(line) && line > 0 ? line : undefined };
+    }
+
+    function openChatMarkdown(ctx, { path, line }) {
+      const service = (key) => {
+        try {
+          const value = ctx.get?.(key);
+          if (value != null) return value;
+        } catch {}
+        try { return ctx[key]; } catch { return undefined; }
+      };
+      const sidebar = service("sidebarRight");
+      const mounted = readSessionIdFromSidebarRight({ sidebarRight: sidebar });
+      if (mounted && sidebar?.openResource) {
+        try {
+          // Match the chat's session file address, including its working directory and remote host.
+          const sessions = service("sessions");
+          const host = sessions?.binding?.(mounted)?.session?.projections?.faceOf?.("workingDirectoryHost")?.getSnapshot?.();
+          const row = sessions?.list?.getSnapshot?.()?.byId?.[mounted];
+          const cwd = host?.cwd ?? row?.projectionValues?.workingDirectory ?? row?.cwd;
+          const fullPath = !cwd || /^(?:[/\\]|[a-z]:[/\\])/i.test(path)
+            ? path : cwd.replace(/[/\\]+$/, "") + "/" + path.replace(/^(?:\.\/)+/, "");
+          const encode = (s) => encodeURIComponent(s).replace(/%3A/gi, ":");
+          const address = "dsh-resource://file/session/" + encode(mounted) + "/" +
+            fullPath.replace(/\\/g, "/").split("/").map(encode).join("/") +
+            (host?.id ? "?host=" + encodeURIComponent(host.id) : "");
+          // DSH's Markdown renderer is a body of its "text" tab. No registry probe is required.
+          sidebar.openResource(address, { kind: "text", ...(line ? { params: { line } } : {}) });
+          return;
+        } catch {}
+      }
+      try {
+        const alternate = service("betterSidebar");
+        const sessionId = mounted || alternate?.getSnapshot?.()?.sessionId || latestDockSessionId;
+        if (sessionId && typeof alternate?.openFile === "function") {
+          alternate.openFile({ sessionId }, path, undefined, line ? { line } : undefined);
+          return;
+        }
+      } catch {}
+      showToast("当前会话的文档预览暂不可用，请稍后重试");
+    }
+
     function extractPathFromTarget(target) {
       let fallbackDir = null;
       const remember = (candidate) => {
@@ -5369,6 +5425,13 @@ table[data-dfr-table="1"] code {
 
         const onClick = (e) => {
           if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+          const markdown = chatMarkdownTarget(e.target);
+          if (markdown) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            if (e.detail <= 1) openChatMarkdown(ctx, markdown);
+            return;
+          }
           const filePath = resolveClickableFilePath(e.target);
           if (!filePath) return;
           const kind = previewKindOf(filePath);
