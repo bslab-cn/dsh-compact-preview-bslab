@@ -29,9 +29,11 @@ import {
   handleWorkspacePinsRequest,
   handleZipRequest,
   normalizeLocalPath,
+  readAutoPinnedSessionsState,
   readPinnedWorkspaceIds,
   readWorkspacePinState,
   resolveExistingTarget,
+  writeAutoPinnedSessionsState,
   writePinnedWorkspaceIds,
   writePluginLog,
   writeWorkspacePinState,
@@ -3326,4 +3328,99 @@ test("apply 注册 /wspin 命令且保留 /pin 兼容", async () => {
 
   for (const cleanup of cleanups) cleanup();
   assert.equal(entries.has("wspin"), false);
+});
+
+test("createSessionAutoPinController 先落盘台账再 pinSession（防孤儿手动置顶），失败完整回滚且顺手清理陈旧残留", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const tmpDir = mkdtempSync(join(tmpdir(), "dfr-autopin-durable-"));
+  const storeFile = join(tmpDir, "auto-pinned-sessions.json");
+
+  try {
+    // 1. 预埋两条历史陈旧残留（已归档 s-old-arch、已被取消置顶的 s-old-unpinned）与一条正常自动置顶 s-keep
+    writeAutoPinnedSessionsState(
+      {
+        enabled: true,
+        entries: {
+          "s-old-arch": { autoPinned: true, reason: "turn_end", pinnedAt: "2026-12-17T00:00:00.000Z", updatedAt: "2026-12-17T00:00:00.000Z" },
+          "s-old-unpinned": { autoPinned: false, reason: "turn_end", pinnedAt: "2026-12-18T00:00:00.000Z", updatedAt: "2026-12-18T00:00:00.000Z" },
+          "s-keep": { autoPinned: true, reason: "turn_end", pinnedAt: "2026-12-29T00:00:00.000Z", updatedAt: "2026-12-29T00:00:00.000Z" },
+        },
+      },
+      storeFile,
+    );
+
+    const pinnedList = ["s-keep"];
+    const archivedSet = new Set(["s-old-arch"]);
+    let diskEntryDuringPin = null;
+    let shouldFailPin = false;
+    const registry = {
+      list: () => [{ id: "w1", sessionIds: ["s-new", "s-fail", "s-keep", "s-old-unpinned", "s-old-arch"] }],
+      get pinnedSessionIds() { return [...pinnedList]; },
+      get archivedSessionIds() { return [...archivedSet]; },
+      pinSession: async (sid) => {
+        // 验证：进入 pinSession 时，磁盘台账已经先写入 autoPinned=true
+        const onDisk = readAutoPinnedSessionsState(storeFile);
+        diskEntryDuringPin = onDisk.entries[sid] || null;
+        if (shouldFailPin) throw new Error("boom");
+        if (!pinnedList.includes(sid)) pinnedList.unshift(sid);
+      },
+      unpinSession: async (sid) => {
+        const i = pinnedList.indexOf(sid);
+        if (i >= 0) pinnedList.splice(i, 1);
+      },
+    };
+
+    const ctrl = createSessionAutoPinController({ getWorkspaceRegistry: () => registry, storeFile });
+
+    // 2. 触发 s-new 自动置顶 -> pinSession 执行前磁盘已有 autoPinned=true，且旧残留顺手被清掉、s-keep 保留
+    const resNew = await ctrl.markNeedsAttention("s-new", "turn_end");
+    assert.equal(resNew.ok, true);
+    assert.equal(resNew.autoPinned, true);
+    assert.equal(diskEntryDuringPin?.autoPinned, true, "pinSession 前必须先落盘 autoPinned=true");
+    const afterNewDisk = readAutoPinnedSessionsState(storeFile);
+    assert.equal(afterNewDisk.entries["s-old-arch"], undefined, "已归档旧残留应顺手清理");
+    assert.equal(afterNewDisk.entries["s-old-unpinned"], undefined, "已解顶旧残留应顺手清理");
+    assert.equal(afterNewDisk.entries["s-keep"]?.autoPinned, true, "仍在置顶中的会话必须保留");
+    assert.equal(afterNewDisk.entries["s-new"]?.autoPinned, true);
+
+    // 3. 模拟在 pinSession 完成后进程重启 -> 新控制器读取磁盘台账，markViewed 必须能正常 unpin，不得误判为手动置顶
+    const ctrlRestarted = createSessionAutoPinController({ getWorkspaceRegistry: () => registry, storeFile });
+    assert.equal(ctrlRestarted.reconcileWithRegistry(), false);
+    const viewedRes = await ctrlRestarted.markViewed("s-new");
+    assert.equal(viewedRes.ok, true);
+    assert.equal(viewedRes.unpinned, true);
+    assert.equal(pinnedList.includes("s-new"), false);
+
+    // 4. 模拟 pinSession 抛错失败 -> 必须回滚磁盘与内存台账，不留脏记录；且已有记录失败时完整复原
+    shouldFailPin = true;
+    const resFail = await ctrlRestarted.markNeedsAttention("s-fail", "turn_end");
+    assert.equal(resFail.ok, false);
+    assert.equal(resFail.skipped, "pin_failed");
+    assert.equal(ctrlRestarted.getSnapshot().items["s-fail"], undefined);
+    assert.equal(readAutoPinnedSessionsState(storeFile).entries["s-fail"], undefined);
+
+    const resFailExisting = await ctrlRestarted.markNeedsAttention("s-keep", "error");
+    assert.equal(resFailExisting.ok, false);
+    assert.equal(resFailExisting.skipped, "pin_failed");
+    assert.equal(ctrlRestarted.getSnapshot().items["s-keep"]?.reason, "turn_end", "已有记录失败时必须复原原状态");
+    assert.equal(readAutoPinnedSessionsState(storeFile).entries["s-keep"]?.reason, "turn_end");
+
+    // 5. 模拟进程在预写台账后、pinSession 完成前崩溃 -> 重启后 reconcileWithRegistry 自动清理未落地预写记录
+    writeAutoPinnedSessionsState(
+      {
+        enabled: true,
+        entries: {
+          "s-crashed-before-pin": { autoPinned: true, reason: "turn_end", pinnedAt: "2026-12-29T05:00:00.000Z", updatedAt: "2026-12-29T05:00:00.000Z" },
+        },
+      },
+      storeFile,
+    );
+    const ctrlAfterCrash = createSessionAutoPinController({ getWorkspaceRegistry: () => registry, storeFile });
+    assert.equal(ctrlAfterCrash.reconcileWithRegistry(), true);
+    assert.equal(ctrlAfterCrash.getSnapshot().items["s-crashed-before-pin"], undefined);
+    assert.equal(readAutoPinnedSessionsState(storeFile).entries["s-crashed-before-pin"], undefined);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

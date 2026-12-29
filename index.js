@@ -2807,10 +2807,13 @@ export function createSessionAutoPinController({
     return task;
   };
 
-  const persistAndNotify = () => {
+  const persistStateOnly = () => {
     try {
       state = writeAutoPinnedSessionsState(state, storeFile);
     } catch {}
+  };
+
+  const notifyChange = () => {
     if (typeof onChange === "function") {
       try {
         onChange(getSnapshot());
@@ -2818,26 +2821,36 @@ export function createSessionAutoPinController({
     }
   };
 
-  const reconcileWithRegistry = () => {
-    const registry = typeof getWorkspaceRegistry === "function" ? getWorkspaceRegistry() : null;
+  const persistAndNotify = () => {
+    persistStateOnly();
+    notifyChange();
+  };
+
+  const pruneStaleEntries = (registry, skipSid = "") => {
     if (!registry) return false;
     const hasPinnedProp = hasRegistryPinnedSet(registry);
     const pinnedNow = hasPinnedProp ? readRegistryIdSet(registry, "pinnedSessionIds") : new Set();
     const archivedNow = readRegistryIdSet(registry, "archivedSessionIds");
     let changed = false;
-    for (const [sid, meta] of Object.entries(state.entries)) {
-      if (inFlightSidCounts.has(sid)) continue;
+    for (const [sid] of Object.entries(state.entries)) {
+      if (sid === skipSid || inFlightSidCounts.has(sid)) continue;
       if (archivedNow.has(sid)) {
         delete state.entries[sid];
         changed = true;
         continue;
       }
-      // 若用户手动点击图钉取消了本由提醒机制自动置顶的会话，尊重用户意愿并清理状态，绝不反复顶回
-      if (meta.autoPinned && hasPinnedProp && !pinnedNow.has(sid)) {
+      // 只要注册表已不再置顶该会话（无论自动置顶或手动置顶待回角标），立即清理陈旧台账，绝不反复顶回
+      if (hasPinnedProp && !pinnedNow.has(sid)) {
         delete state.entries[sid];
         changed = true;
       }
     }
+    return changed;
+  };
+
+  const reconcileWithRegistry = () => {
+    const registry = typeof getWorkspaceRegistry === "function" ? getWorkspaceRegistry() : null;
+    const changed = pruneStaleEntries(registry);
     if (changed) persistAndNotify();
     return changed;
   };
@@ -2867,6 +2880,9 @@ export function createSessionAutoPinController({
         return { ok: false, skipped: "ineligible" };
       }
 
+      // 顺手清理已归档或已解顶的历史残留，避免长期只用移动端时台账越积越多
+      pruneStaleEntries(registry, sid);
+
       const hasPinnedProp = hasRegistryPinnedSet(registry);
       const pinnedNow = hasPinnedProp ? readRegistryIdSet(registry, "pinnedSessionIds") : new Set();
       const prev = state.entries[sid] || null;
@@ -2885,9 +2901,42 @@ export function createSessionAutoPinController({
         return { ok: true, sessionId: sid, autoPinned: false, reason };
       }
 
+      const prevBackup = prev
+        ? {
+            ...prev,
+            pendingCallIds: Array.isArray(prev.pendingCallIds) ? [...prev.pendingCallIds] : [],
+            pendingApprovalIds: Array.isArray(prev.pendingApprovalIds) ? [...prev.pendingApprovalIds] : [],
+          }
+        : null;
+      const computeAutoEntry = () => {
+        const effectiveReason = pendingFor(pendingApprovals, sid).size || (prev?.pendingApprovalIds?.length ?? 0) > 0
+          ? "approval"
+          : pendingFor(pendingCalls, sid).size || (prev?.pendingCallIds?.length ?? 0) > 0
+            ? "question"
+            : String(reason || "turn_end");
+        return {
+          autoPinned: true,
+          reason: effectiveReason,
+          pendingCallIds: [...pendingFor(pendingCalls, sid)],
+          pendingApprovalIds: [...pendingFor(pendingApprovals, sid)],
+          pinnedAt: prev?.pinnedAt || nowIso,
+          updatedAt: nowIso,
+        };
+      };
+
+      // 先落盘自动置顶台账再调用 pinSession（崩溃安全）：
+      // 若在 pinSession 后进程重启，台账已有 autoPinned=true，绝不会被误判为手动置顶；
+      // 若 pinSession 本身失败，立刻回滚台账。
+      const stagedEntry = computeAutoEntry();
+      state.entries[sid] = stagedEntry;
+      persistStateOnly();
+
       try {
         await registry.pinSession(sid);
       } catch (err) {
+        if (prevBackup) state.entries[sid] = prevBackup;
+        else delete state.entries[sid];
+        persistStateOnly();
         writePluginLog("auto-pin pinSession skipped", {
           sessionId: sid,
           reason,
@@ -2896,20 +2945,17 @@ export function createSessionAutoPinController({
         return { ok: false, skipped: "pin_failed" };
       }
 
-      const effectiveReason = pendingFor(pendingApprovals, sid).size || (prev?.pendingApprovalIds?.length ?? 0) > 0
-        ? "approval"
-        : pendingFor(pendingCalls, sid).size || (prev?.pendingCallIds?.length ?? 0) > 0
-          ? "question"
-          : String(reason || "turn_end");
-      state.entries[sid] = {
-        autoPinned: true,
-        reason: effectiveReason,
-        pendingCallIds: [...pendingFor(pendingCalls, sid)],
-        pendingApprovalIds: [...pendingFor(pendingApprovals, sid)],
-        pinnedAt: prev?.pinnedAt || nowIso,
-        updatedAt: nowIso,
-      };
-      persistAndNotify();
+      const finalEntry = computeAutoEntry();
+      const changedDuringPin =
+        finalEntry.reason !== stagedEntry.reason ||
+        finalEntry.pendingCallIds.join("\u0000") !== stagedEntry.pendingCallIds.join("\u0000") ||
+        finalEntry.pendingApprovalIds.join("\u0000") !== stagedEntry.pendingApprovalIds.join("\u0000");
+      if (changedDuringPin) {
+        state.entries[sid] = finalEntry;
+        persistAndNotify();
+      } else {
+        notifyChange();
+      }
       writePluginLog("auto-pin elevated session to top", { sessionId: sid, reason });
       return { ok: true, sessionId: sid, autoPinned: true, reason };
     }, sid);
@@ -2950,6 +2996,7 @@ export function createSessionAutoPinController({
         }
       }
       delete state.entries[sid];
+      pruneStaleEntries(registry, sid);
       persistAndNotify();
       writePluginLog("auto-pin cleared attention", { sessionId: sid, wasAutoPinned: prev.autoPinned, unpinned });
       return { ok: true, sessionId: sid, unpinned };
@@ -3457,8 +3504,27 @@ export function apply(ctx, config = {}) {
     defaultEnabled: config?.autoPinOnReply !== false,
   });
   const detachAutoPinEvents = autoPinCtrl.attachEvents(ctx);
+  let autoPinBootReconciled = false;
+  let autoPinDisposed = false;
+  const runBootReconcile = () => {
+    if (autoPinDisposed || autoPinBootReconciled) return;
+    if (!getWorkspaceRegistry()) return;
+    autoPinBootReconciled = true;
+    try {
+      autoPinCtrl.reconcileWithRegistry();
+    } catch {}
+  };
+  runBootReconcile();
+  if (!autoPinBootReconciled && typeof ctx?.inject === "function") {
+    ctx.inject(["workspaceRegistry"], () => {
+      runBootReconcile();
+    });
+  }
   if (typeof ctx?.effect === "function") {
-    ctx.effect(() => () => detachAutoPinEvents());
+    ctx.effect(() => () => {
+      autoPinDisposed = true;
+      detachAutoPinEvents();
+    });
   }
 
   let routesMounted = false;
