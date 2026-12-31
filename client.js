@@ -147,6 +147,7 @@ window.__ModuleLoader__.load({
   padding: 24px;
 }
 #${MODAL_ID} .dfr-modal-box {
+  position: relative;
   width: min(1200px, 94vw);
   height: min(860px, 90vh);
   border-radius: 14px;
@@ -156,6 +157,46 @@ window.__ModuleLoader__.load({
   background: var(--dsw-alias-bg-elevated, #1c1c20);
   border: 1px solid rgba(127, 127, 127, 0.32);
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+#${MODAL_ID} .dfr-subpreview-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: rgba(10, 10, 14, 0.78);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+#${MODAL_ID} .dfr-subpreview-card {
+  width: min(1040px, 96%);
+  height: min(760px, 94%);
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  background: #141519;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.55);
+}
+#${MODAL_ID} .dfr-subpreview-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fde68a;
+  white-space: nowrap;
+}
+#${MODAL_ID} .dfr-subpreview-notice {
+  padding: 8px 14px;
+  font-size: 12px;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.12);
+  border-top: 1px solid rgba(245, 158, 11, 0.28);
+  text-align: center;
 }
 #${MODAL_ID} .dfr-modal-box--audio {
   width: min(560px, 92vw);
@@ -1586,6 +1627,69 @@ table[data-dfr-table="1"] code {
       document.getElementById(MODAL_ID)?.remove();
     }
 
+    const HTML_SITE_EXT_RE = /\.(?:html?|xhtml)$/i;
+
+    function isLoopbackHostName(host) {
+      return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    }
+
+    function canUseLocalSitePreview(filePath) {
+      if (!HTML_SITE_EXT_RE.test(String(filePath || ""))) return false;
+      try {
+        const loc = window.location;
+        const pageLocal = loc.protocol === "dsh-app:" || isLoopbackHostName(loc.hostname);
+        if (!pageLocal) return false;
+        const apiParsed = new URL(getApiOrigin());
+        return isLoopbackHostName(apiParsed.hostname);
+      } catch {
+        return false;
+      }
+    }
+
+    function parseFileHrefWithMediaTime(rawHref) {
+      if (typeof rawHref !== "string") return null;
+      const trimmed = rawHref.trim();
+      if (!/^file:\/\//i.test(trimmed)) return null;
+      let parsed;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        return null;
+      }
+      if (parsed.protocol !== "file:") return null;
+      if (parsed.hostname && parsed.hostname !== "localhost") return null;
+      let decodedPath;
+      try {
+        decodedPath = decodeURIComponent(parsed.pathname);
+      } catch {
+        return null;
+      }
+      if (!decodedPath || !decodedPath.startsWith("/") || decodedPath.includes("\0")) return null;
+      let startSec = null;
+      let endSec = null;
+      const hash = String(parsed.hash || "").replace(/^#/, "");
+      const tMatch = /(?:^|&)t=([0-9]+(?:\.[0-9]+)?)(?:,([0-9]+(?:\.[0-9]+)?))?/i.exec(hash);
+      if (tMatch) {
+        const s = Number.parseFloat(tMatch[1]);
+        if (Number.isFinite(s) && s >= 0) startSec = s;
+        if (tMatch[2] !== undefined) {
+          const e = Number.parseFloat(tMatch[2]);
+          if (Number.isFinite(e) && e >= 0) endSec = e;
+        }
+      }
+      return { path: decodedPath, startSec, endSec };
+    }
+
+    function formatMediaSec(sec) {
+      if (!Number.isFinite(sec) || sec < 0) return "0:00";
+      const total = Math.floor(sec);
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const s = total % 60;
+      const pad = (n) => String(n).padStart(2, "0");
+      return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+    }
+
     function previewKindOf(filePath) {
       if (WEB_EXT_RE.test(filePath)) return "web";
       if (IMAGE_EXT_RE.test(filePath)) return "image";
@@ -1815,12 +1919,185 @@ table[data-dfr-table="1"] code {
         let iframeEl = null;
         let hotReloadOn = true;
         let watchEs = null;
+        let modalDisposed = false;
+        let activeIframeUrl = `${viewUrl}&live=1`;
+        let subPreviewEl = null;
+        let subPreviewCleanup = null;
+
+        const closeSubPreview = () => {
+          if (typeof subPreviewCleanup === "function") {
+            try { subPreviewCleanup(); } catch {}
+            subPreviewCleanup = null;
+          }
+          if (subPreviewEl) {
+            subPreviewEl.remove();
+            subPreviewEl = null;
+            return true;
+          }
+          return false;
+        };
+        overlay.__dfrCloseSubPreview = closeSubPreview;
+
+        const openSubPreview = ({ path: targetPath, startSec, endSec }) => {
+          const targetKind = previewKindOf(targetPath);
+          if (targetKind !== "video" && targetKind !== "audio" && targetKind !== "image") {
+            void openPath(targetPath, false);
+            return;
+          }
+          closeSubPreview();
+
+          const backdrop = document.createElement("div");
+          backdrop.className = "dfr-subpreview-backdrop";
+          backdrop.addEventListener("click", (e) => {
+            if (e.target === backdrop) closeSubPreview();
+          });
+
+          const card = document.createElement("div");
+          card.className = "dfr-subpreview-card";
+
+          const subBar = document.createElement("div");
+          subBar.className = "dfr-modal-bar";
+          const subName = targetPath.split("/").filter(Boolean).pop() || targetPath;
+          const subIcon = targetKind === "video" ? "🎬" : targetKind === "image" ? "🖼️" : "🎵";
+          const subTitle = document.createElement("div");
+          subTitle.className = "dfr-modal-title";
+          subTitle.title = targetPath;
+          subTitle.textContent = `${subIcon} 原片：${subName}`;
+          subBar.appendChild(subTitle);
+
+          if (Number.isFinite(startSec) && (startSec > 0 || Number.isFinite(endSec))) {
+            const pill = document.createElement("span");
+            pill.className = "dfr-subpreview-pill";
+            pill.textContent = Number.isFinite(endSec) && endSec > startSec
+              ? `片段 ${formatMediaSec(startSec)} – ${formatMediaSec(endSec)}`
+              : `起点 ${formatMediaSec(startSec)}`;
+            subBar.appendChild(pill);
+          }
+
+          let subMediaEl = null;
+          let noticeEl = null;
+          const showNotice = (msg) => {
+            if (!noticeEl) {
+              noticeEl = document.createElement("div");
+              noticeEl.className = "dfr-subpreview-notice";
+              card.appendChild(noticeEl);
+            }
+            noticeEl.textContent = msg;
+            noticeEl.style.display = "block";
+          };
+
+          if (targetKind === "video" || targetKind === "audio") {
+            const speeds = [0.75, 1, 1.25, 1.5, 2];
+            let speedIdx = 1;
+            const speedBtn = mkBtn("1.0x", () => {
+              speedIdx = (speedIdx + 1) % speeds.length;
+              if (subMediaEl) subMediaEl.playbackRate = speeds[speedIdx];
+              speedBtn.textContent = `${speeds[speedIdx]}x`;
+            });
+            subBar.appendChild(speedBtn);
+            if (Number.isFinite(startSec) && startSec > 0) {
+              subBar.appendChild(mkBtn("↺ 回起点", () => {
+                if (!subMediaEl) return;
+                subMediaEl.currentTime = startSec;
+                if (noticeEl) noticeEl.style.display = "none";
+                subMediaEl.play().catch(() => {});
+              }));
+            }
+            if (targetKind === "video" && typeof window !== "undefined" && typeof window.__dshVideoReviewOpen === "function") {
+              subBar.appendChild(mkBtn("🎞️ 精审窗", () => {
+                const reviewOpts = {};
+                if (Number.isFinite(startSec)) {
+                  reviewOpts.time = startSec;
+                  reviewOpts.inTime = startSec;
+                }
+                if (Number.isFinite(endSec) && (!Number.isFinite(startSec) || endSec > startSec)) {
+                  reviewOpts.outTime = endSec;
+                }
+                closeSubPreview();
+                dismissPreviewModal();
+                window.__dshVideoReviewOpen(targetPath, reviewOpts);
+              }));
+            }
+          }
+
+          subBar.appendChild(mkBtn("↗️ 系统打开", () => void openPath(targetPath, false, { expectFile: true })));
+          subBar.appendChild(mkBtn("📂 Finder", () => void openPath(targetPath, true)));
+          subBar.appendChild(mkBtn("✕ 返回选片", closeSubPreview));
+          card.appendChild(subBar);
+
+          const targetViewUrl = `${getApiOrigin()}/plugins/finder-reveal/view?path=${encodeURIComponent(targetPath)}`;
+          if (targetKind === "image") {
+            const stage = document.createElement("div");
+            stage.className = "dfr-image-stage";
+            const img = document.createElement("img");
+            img.src = targetViewUrl;
+            img.alt = subName;
+            img.addEventListener("error", () => {
+              showNotice("原图加载失败，请确认磁盘已连接，或点击右上角「系统打开」。");
+            });
+            stage.appendChild(img);
+            card.appendChild(stage);
+          } else {
+            const stage = document.createElement("div");
+            stage.className = "dfr-media-stage";
+            subMediaEl = document.createElement(targetKind === "video" ? "video" : "audio");
+            const directUrl =
+              targetKind === "video" && typeof window !== "undefined" && typeof window.__dshVideoReviewStreamUrl === "function"
+                ? window.__dshVideoReviewStreamUrl(targetPath)
+                : null;
+            subMediaEl.src = directUrl || targetViewUrl;
+            if (directUrl) subMediaEl.crossOrigin = "anonymous";
+            subMediaEl.controls = true;
+            subMediaEl.playsInline = true;
+            subMediaEl.preload = "metadata";
+
+            let didInitialSeek = false;
+            let didRangeStop = false;
+            const onMeta = () => {
+              if (!didInitialSeek && Number.isFinite(startSec) && startSec > 0) {
+                didInitialSeek = true;
+                try {
+                  subMediaEl.currentTime = Math.min(startSec, Number.isFinite(subMediaEl.duration) ? Math.max(0, subMediaEl.duration - 0.1) : startSec);
+                } catch {}
+              }
+              subMediaEl.play().catch(() => {});
+            };
+            const onTime = () => {
+              if (!didRangeStop && Number.isFinite(endSec) && Number.isFinite(startSec) && endSec > startSec && subMediaEl.currentTime >= endSec) {
+                didRangeStop = true;
+                subMediaEl.pause();
+                showNotice(`已播到选定片段结尾（${formatMediaSec(endSec)}），点击播放可继续看完整原片。`);
+              }
+            };
+            const onErr = () => {
+              showNotice("原片加载失败，请确认家庭存储 / 外接硬盘已连接，或点击右上角「系统打开」。");
+            };
+            subMediaEl.addEventListener("loadedmetadata", onMeta);
+            subMediaEl.addEventListener("timeupdate", onTime);
+            subMediaEl.addEventListener("error", onErr);
+            subPreviewCleanup = () => {
+              try {
+                subMediaEl.pause();
+                subMediaEl.removeAttribute("src");
+                subMediaEl.load();
+              } catch {}
+            };
+            stage.appendChild(subMediaEl);
+            card.appendChild(stage);
+          }
+
+          backdrop.appendChild(card);
+          box.appendChild(backdrop);
+          subPreviewEl = backdrop;
+        };
+
         const startWatch = () => {
           if (watchEs || typeof EventSource !== "function") return;
           watchEs = new EventSource(`${getApiOrigin()}/plugins/finder-reveal/watch?path=${encodeURIComponent(filePath)}`);
           watchEs.addEventListener("reload", () => {
             if (hotReloadOn && iframeEl) {
-              iframeEl.src = `${viewUrl}&live=1&_t=${Date.now()}`;
+              const sepChar = activeIframeUrl.includes("?") ? "&" : "?";
+              iframeEl.src = `${activeIframeUrl}${sepChar}_t=${Date.now()}`;
               showToast("🔥 检测到文件变更，画布已热刷新");
             }
           });
@@ -1848,11 +2125,52 @@ table[data-dfr-table="1"] code {
         box.appendChild(bar);
 
         iframeEl = document.createElement("iframe");
-        iframeEl.src = `${viewUrl}&live=1`;
         iframeEl.style.flex = "1";
         iframeEl.style.height = "100%";
-        iframeEl.setAttribute("sandbox", "allow-scripts allow-forms allow-popups allow-modals");
         box.appendChild(iframeEl);
+
+        if (canUseLocalSitePreview(filePath)) {
+          const mountAbort = typeof AbortController === "function" ? new AbortController() : null;
+          modalDisposers.push(() => { try { mountAbort?.abort(); } catch {} });
+          fetch(`${getApiOrigin()}/plugins/finder-reveal/site-mount?path=${encodeURIComponent(filePath)}`, {
+            cache: "no-store",
+            ...(mountAbort ? { signal: mountAbort.signal } : {}),
+          })
+            .then((r) => r.json().catch(() => ({})))
+            .then((data) => {
+              if (modalDisposed || !iframeEl) return;
+              if (data && data.ok && typeof data.url === "string" && data.url) {
+                let isIsolatedSiteOrigin = false;
+                try {
+                  const siteOrigin = new URL(data.url).origin;
+                  const apiOrigin = new URL(getApiOrigin()).origin;
+                  isIsolatedSiteOrigin =
+                    siteOrigin !== window.location.origin &&
+                    siteOrigin !== apiOrigin &&
+                    /^http:\/\/127\.0\.0\.1:\d+$/.test(siteOrigin);
+                } catch {}
+                activeIframeUrl = data.url;
+                iframeEl.setAttribute(
+                  "sandbox",
+                  isIsolatedSiteOrigin
+                    ? "allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                    : "allow-scripts allow-forms allow-popups allow-modals",
+                );
+                iframeEl.src = activeIframeUrl;
+              } else {
+                iframeEl.setAttribute("sandbox", "allow-scripts allow-forms allow-popups allow-modals");
+                iframeEl.src = activeIframeUrl;
+              }
+            })
+            .catch(() => {
+              if (modalDisposed || !iframeEl) return;
+              iframeEl.setAttribute("sandbox", "allow-scripts allow-forms allow-popups allow-modals");
+              iframeEl.src = activeIframeUrl;
+            });
+        } else {
+          iframeEl.setAttribute("sandbox", "allow-scripts allow-forms allow-popups allow-modals");
+          iframeEl.src = activeIframeUrl;
+        }
 
         const errBar = document.createElement("div");
         errBar.style.cssText = "display:none;padding:8px 12px;background:rgba(220,38,38,0.16);border-top:1px solid rgba(220,38,38,0.45);font-size:12px;align-items:center;gap:10px;";
@@ -1874,14 +2192,25 @@ table[data-dfr-table="1"] code {
         const onMsg = (ev) => {
           if (!iframeEl || ev?.source !== iframeEl.contentWindow) return;
           const d = ev?.data;
-          if (!d || d.type !== "dfr-html-error") return;
+          if (!d || typeof d !== "object") return;
+          if (d.type === "dfr-html-open-file" && typeof d.href === "string") {
+            const parsedFile = parseFileHrefWithMediaTime(d.href);
+            if (parsedFile) openSubPreview(parsedFile);
+            return;
+          }
+          if (d.type !== "dfr-html-error") return;
           lastErrPayload = d;
           errText.textContent = `❌ 页面脚本报错：${d.message}${d.line ? ` (L${d.line})` : ""}`;
           errBar.style.display = "flex";
         };
         window.addEventListener("message", onMsg);
         startWatch();
-        modalDisposers.push(stopWatch, () => window.removeEventListener("message", onMsg));
+        modalDisposers.push(
+          () => { modalDisposed = true; },
+          closeSubPreview,
+          stopWatch,
+          () => window.removeEventListener("message", onMsg),
+        );
       } else if (kind === "image") {
         let actualSize = false;
         const stage = document.createElement("div");
@@ -5456,6 +5785,10 @@ table[data-dfr-table="1"] code {
 
         const onKeyDown = (e) => {
           if (e.key === "Escape") {
+            const modalEl = document.getElementById(MODAL_ID);
+            if (modalEl && typeof modalEl.__dfrCloseSubPreview === "function" && modalEl.__dfrCloseSubPreview()) {
+              return;
+            }
             dismissMenu();
             dismissPreviewModal();
             dismissTaskRadarDrawer();

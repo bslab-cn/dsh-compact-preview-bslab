@@ -28,6 +28,7 @@
   },
   "files": [
     "index.js",
+    "site-server.js",
     "share-bridge.js",
     "macos-share.swift",
     "dsh-go-native.js",

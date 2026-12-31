@@ -268,9 +268,10 @@ test("第7轮安全攻防：CSRF Origin:null/cross-site拦截、敏感路径与�
     rmSync(dir, { recursive: true, force: true });
   }
 
-  // 5. client.js iframe sandbox 不含 allow-same-origin，且校验 ev.source
+  // 5. client.js 仅在独立隔离回环站点端口启用 allow-same-origin，主端口 /view 回退严禁 allow-same-origin，且校验 ev.source
   const clientSrc = readFileSync(new URL("./client.js", import.meta.url), "utf8");
-  assert.doesNotMatch(clientSrc, /sandbox",\s*"[^"]*allow-same-origin/);
+  assert.match(clientSrc, /siteOrigin\s*!==\s*window\.location\.origin\s*&&\s*siteOrigin\s*!==\s*apiOrigin/);
+  assert.match(clientSrc, /isIsolatedSiteOrigin\s*\?\s*"allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"\s*:\s*"allow-scripts allow-forms allow-popups allow-modals"/);
   assert.match(clientSrc, /ev\?\.source\s*!==\s*iframeEl\.contentWindow/);
 
   // 6. 超大 POST 请求体必须返回 413 Payload Too Large

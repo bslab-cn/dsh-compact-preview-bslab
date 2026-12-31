@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -24,10 +25,12 @@ import {
   handleComposerDiagRequest,
   handleOpenRequest,
   handleShareRequest,
+  handleSiteMountRequest,
   handleViewRequest,
   handleWatchRequest,
   handleWorkspacePinsRequest,
   handleZipRequest,
+  isBlockedSensitivePath,
   normalizeLocalPath,
   readAutoPinnedSessionsState,
   readPinnedWorkspaceIds,
@@ -38,6 +41,7 @@ import {
   writePluginLog,
   writeWorkspacePinState,
 } from "./index.js";
+import { createLocalSitePreviewServer } from "./site-server.js";
 import {
   SHARE_MODES,
   WECHAT_SHARE_EXTENSION_ID,
@@ -3421,6 +3425,159 @@ test("createSessionAutoPinController 先落盘台账再 pinSession（防孤儿�
     assert.equal(ctrlAfterCrash.getSnapshot().items["s-crashed-before-pin"], undefined);
     assert.equal(readAutoPinnedSessionsState(storeFile).entries["s-crashed-before-pin"], undefined);
   } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("createLocalSitePreviewServer 支持相对视频 Range 流、桥接注入、目录越界/隐藏文件/符号链接逃逸拦截与 handleSiteMountRequest", async () => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "dfr-site-preview-"));
+  const siteDir = join(tmpDir, "一家人的故事");
+  const clipDir = join(siteDir, "片段");
+  const outsideFile = join(tmpDir, "outside.mp4");
+  mkdirSync(clipDir, { recursive: true });
+  const htmlPath = join(siteDir, "叮当和阅阅的2026年.html");
+  const clipVideo = join(clipDir, "001.mp4");
+  const clipPoster = join(clipDir, "001.jpg");
+  const hiddenEnv = join(siteDir, ".env");
+  const escapeLink = join(clipDir, "escape.mp4");
+  const videoBytes = Buffer.from("0123456789abcdefghijklmnopqrstuvwxyz");
+  writeFileSync(htmlPath, "<!doctype html><html><head><title>选片</title></head><body><video src=\"片段/001.mp4\"></video></body></html>", "utf8");
+  writeFileSync(clipVideo, videoBytes);
+  writeFileSync(clipPoster, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  writeFileSync(hiddenEnv, "SECRET=123", "utf8");
+  writeFileSync(outsideFile, Buffer.from("OUTSIDE"));
+  symlinkSync(outsideFile, escapeLink);
+
+  const siteServer = createLocalSitePreviewServer({
+    normalizeLocalPath,
+    isBlockedSensitivePath,
+  });
+
+  try {
+    // 1) handleSiteMountRequest 拒绝跨站来源与非 HTML 文件
+    const mkRes = () => {
+      let status = 0;
+      let headers = {};
+      let body = "";
+      return {
+        writeHead(code, h) { status = code; headers = h || {}; },
+        end(chunk) { if (chunk) body += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk); },
+        get status() { return status; },
+        get headers() { return headers; },
+        get body() { return body; },
+      };
+    };
+
+    const rCross = mkRes();
+    await handleSiteMountRequest(
+      { method: "GET", url: `/plugins/finder-reveal/site-mount?path=${encodeURIComponent(htmlPath)}`, headers: { origin: "https://evil.example" } },
+      rCross,
+      { siteServer },
+    );
+    assert.equal(rCross.status, 403);
+
+    const rNonHtml = mkRes();
+    await handleSiteMountRequest(
+      { method: "GET", url: `/plugins/finder-reveal/site-mount?path=${encodeURIComponent(clipVideo)}`, headers: {} },
+      rNonHtml,
+      { siteServer },
+    );
+    assert.equal(rNonHtml.status, 403);
+
+    // 2) 正常挂载 HTML 并复用同一 token
+    const rMount1 = mkRes();
+    await handleSiteMountRequest(
+      { method: "GET", url: `/plugins/finder-reveal/site-mount?path=${encodeURIComponent(htmlPath)}`, headers: {} },
+      rMount1,
+      { siteServer },
+    );
+    assert.equal(rMount1.status, 200);
+    const m1 = JSON.parse(rMount1.body);
+    assert.equal(m1.ok, true);
+    assert.match(m1.origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.match(m1.url, /\/site\/[a-f0-9]+\/.*\?live=1$/);
+
+    const rMount2 = mkRes();
+    await handleSiteMountRequest(
+      { method: "GET", url: `/plugins/finder-reveal/site-mount?path=${encodeURIComponent(htmlPath)}`, headers: {} },
+      rMount2,
+      { siteServer },
+    );
+    const m2 = JSON.parse(rMount2.body);
+    assert.equal(m2.token, m1.token, "同一 HTML 重复挂载应复用 token 保持 localStorage 与缓存稳定");
+
+    // 3) 真实 HTTP 获取入口 HTML：带桥接脚本与 frame-ancestors，无 sandbox 头
+    const htmlResp = await fetch(m1.url);
+    assert.equal(htmlResp.status, 200);
+    assert.match(htmlResp.headers.get("content-type") || "", /text\/html/);
+    assert.match(htmlResp.headers.get("content-security-policy") || "", /frame-ancestors/);
+    assert.doesNotMatch(htmlResp.headers.get("content-security-policy") || "", /\bsandbox\b/);
+    const htmlBody = await htmlResp.text();
+    assert.match(htmlBody, /dfr-html-error/);
+    assert.match(htmlBody, /dfr-html-open-file/);
+
+    // 4) 相对路径读取中文子目录封面图和 MP4 206 Range 流 + HEAD + 416
+    const baseDirUrl = `${m1.origin}/site/${m1.token}/`;
+    const posterResp = await fetch(`${baseDirUrl}${encodeURIComponent("片段")}/001.jpg`);
+    assert.equal(posterResp.status, 200);
+    assert.equal(posterResp.headers.get("content-type"), "image/jpeg");
+    assert.equal((await posterResp.arrayBuffer()).byteLength, 4);
+
+    const rangeResp = await fetch(`${baseDirUrl}${encodeURIComponent("片段")}/001.mp4`, {
+      headers: { Range: "bytes=4-13" },
+    });
+    assert.equal(rangeResp.status, 206);
+    assert.equal(rangeResp.headers.get("content-type"), "video/mp4");
+    assert.equal(rangeResp.headers.get("accept-ranges"), "bytes");
+    assert.equal(rangeResp.headers.get("content-range"), `bytes 4-13/${videoBytes.length}`);
+    assert.equal(await rangeResp.text(), "456789abcd");
+
+    const headResp = await fetch(`${baseDirUrl}${encodeURIComponent("片段")}/001.mp4`, { method: "HEAD" });
+    assert.equal(headResp.status, 200);
+    assert.equal(headResp.headers.get("content-length"), String(videoBytes.length));
+
+    const badRangeResp = await fetch(`${baseDirUrl}${encodeURIComponent("片段")}/001.mp4`, {
+      headers: { Range: "bytes=999-1000" },
+    });
+    assert.equal(badRangeResp.status, 416);
+
+    // 5) 安全拦截：原始编码路径穿越、隐藏文件、符号链接逃逸、伪造 token
+    const rawSlashTravStatus = await new Promise((resolveStatus, rejectErr) => {
+      const req = http.request(
+        { hostname: "127.0.0.1", port: siteServer.port, path: `/site/${m1.token}/%2e%2e%2foutside.mp4`, method: "GET" },
+        (res) => {
+          res.resume();
+          resolveStatus(res.statusCode);
+        },
+      );
+      req.on("error", rejectErr);
+      req.end();
+    });
+    assert.equal(rawSlashTravStatus, 403);
+
+    const rawNormalizedTravStatus = await new Promise((resolveStatus, rejectErr) => {
+      const req = http.request(
+        { hostname: "127.0.0.1", port: siteServer.port, path: `/site/${m1.token}/%2e%2e/outside.mp4`, method: "GET" },
+        (res) => {
+          res.resume();
+          resolveStatus(res.statusCode);
+        },
+      );
+      req.on("error", rejectErr);
+      req.end();
+    });
+    assert.equal(rawNormalizedTravStatus, 404);
+
+    const hiddenResp = await fetch(`${baseDirUrl}.env`);
+    assert.equal(hiddenResp.status, 403);
+
+    const symResp = await fetch(`${baseDirUrl}${encodeURIComponent("片段")}/escape.mp4`);
+    assert.equal(symResp.status, 403);
+
+    const badTokenResp = await fetch(`${m1.origin}/site/${"f".repeat(48)}/001.mp4`);
+    assert.equal(badTokenResp.status, 404);
+  } finally {
+    await siteServer.dispose();
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -11,6 +11,10 @@ import {
   createShareZipForDirectory,
   defaultRunShare,
 } from "./share-bridge.js";
+import {
+  createLocalSitePreviewServer,
+  injectHtmlBridge,
+} from "./site-server.js";
 
 export const name = "dsh-finder-reveal";
 export const inject = ["commands"];
@@ -415,7 +419,7 @@ const PREVIEWABLE_MIME = {
   ".flac": "audio/flac",
 };
 const MAX_WEB_PREVIEW_BYTES = 32 * 1024 * 1024;
-const MAX_MEDIA_PREVIEW_BYTES = 1024 * 1024 * 1024; // 1 GiB for local streaming
+const MAX_MEDIA_PREVIEW_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB for local streaming
 
 export function handleViewRequest(
   req,
@@ -597,15 +601,8 @@ export function handleViewRequest(
 
     let content = readFile(realPath);
     if (!wantsDownload && wantsLiveBridge) {
-      // 内置报错风暴限流（1秒最多5条+同错去重），防止 rAF 死循环抛错卡死宿主 UI
-      const bridgeInner = `(function(){if(window.__dfrErrBridge)return;window.__dfrErrBridge=1;var winStart=0,winCnt=0,lastKey="";var post=function(p){try{var now=Date.now();if(now-winStart>1000){winStart=now;winCnt=0;}var key=String(p.message||"")+"@"+String(p.line||0);if(key===lastKey&&winCnt>=2)return;if(winCnt>=5)return;winCnt++;lastKey=key;window.parent&&window.parent.postMessage(p,"*");}catch(e){}};window.addEventListener("error",function(e){post({type:"dfr-html-error",message:String(e.message||"Runtime error"),source:String(e.filename||""),line:Number(e.lineno||0),col:Number(e.colno||0),stack:String((e.error&&e.error.stack)||"")});});window.addEventListener("unhandledrejection",function(e){var r=e.reason;post({type:"dfr-html-error",message:String((r&&r.message)||r||"Unhandled promise rejection"),source:"",line:0,col:0,stack:String((r&&r.stack)||"")});});})();`;
-      const bridgeScript = ext === ".xhtml"
-        ? `<script data-dfr-error-bridge="1">//<![CDATA[\n${bridgeInner}\n//]]></script>`
-        : `<script data-dfr-error-bridge>${bridgeInner}</script>`;
-      const htmlStr = Buffer.isBuffer(content) ? content.toString("utf8") : String(content);
-      content = /<head[^>]*>/i.test(htmlStr)
-        ? htmlStr.replace(/<head[^>]*>/i, (m) => `${m}\n${bridgeScript}`)
-        : `${bridgeScript}\n${htmlStr}`;
+      // 内置报错风暴限流（1秒最多5条+同错去重）与 file:// 原片链接点击桥接
+      content = injectHtmlBridge(content, ext);
     }
     res.writeHead(200, headers);
     res.end(content);
@@ -613,6 +610,48 @@ export function handleViewRequest(
     writePluginLog("handleViewRequest read error", { error: err instanceof Error ? err.message : String(err) });
     return sendText(500, "读取失败");
   }
+}
+
+export async function handleSiteMountRequest(req, res, { siteServer } = {}) {
+  const json = (status, body) => {
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify(body));
+  };
+
+  const method = (req.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "POST") {
+    return json(405, { ok: false, error: "仅支持 GET/POST 请求" });
+  }
+  if (!isAllowedOrigin(req)) {
+    return json(403, { ok: false, error: "拒绝跨站调用" });
+  }
+  if (!siteServer || typeof siteServer.mountHtmlFile !== "function") {
+    return json(503, { ok: false, error: "本机站点预览服务未就绪" });
+  }
+
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+  } catch {
+    return json(400, { ok: false, error: "请求地址无效" });
+  }
+
+  const rawPath = parsedUrl.searchParams.get("path") || "";
+  const mounted = await siteServer.mountHtmlFile(rawPath);
+  if (!mounted?.ok) {
+    return json(mounted?.status || 400, { ok: false, error: mounted?.error || "挂载预览站点失败" });
+  }
+  return json(200, {
+    ok: true,
+    url: mounted.url,
+    origin: mounted.origin,
+    token: mounted.token,
+    entryName: mounted.entryName,
+  });
 }
 
 export function handleWatchRequest(
@@ -3423,7 +3462,7 @@ function registerPreviewGroup(scope, service, key, definitions) {
   else register();
 }
 
-function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspaceRegistry, autoPinCtrl) {
+function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspaceRegistry, autoPinCtrl, siteServer) {
   if (!webServer || typeof webServer.register !== "function") return false;
   if (!hasDshConnectionGate(connection)) {
     writePluginLog("webServer routes skipped: connection admission service unavailable");
@@ -3440,6 +3479,7 @@ function mountFinderRoutes(scope, webServer, connection, liveMonitor, getWorkspa
   const routes = [
     { kind: "exact", path: "/plugins/finder-reveal/open", handler: guardDshRouteHandler(connection, (req, res) => void handleOpenRequest(req, res)) },
     { kind: "exact", path: "/plugins/finder-reveal/view", handler: guardDshRouteHandler(connection, (req, res) => handleViewRequest(req, res)) },
+    { kind: "exact", path: "/plugins/finder-reveal/site-mount", handler: guardDshRouteHandler(connection, (req, res) => void handleSiteMountRequest(req, res, { siteServer })) },
     { kind: "exact", path: "/plugins/finder-reveal/watch", handler: guardDshRouteHandler(connection, (req, res) => handleWatchRequest(req, res, { watchSet: scopeWatchers })) },
     { kind: "exact", path: "/plugins/finder-reveal/mesh-inspect", handler: guardDshRouteHandler(connection, (req, res) => handleMeshInspectRequest(req, res)) },
     { kind: "exact", path: "/plugins/finder-reveal/zip", handler: guardDshRouteHandler(connection, (req, res) => void handleZipRequest(req, res)) },
@@ -3506,8 +3546,16 @@ export function apply(ctx, config = {}) {
   });
 
   const liveMonitor = createDshLiveMonitor(ctx);
+  const siteServer = createLocalSitePreviewServer({
+    normalizeLocalPath,
+    isBlockedSensitivePath,
+    writePluginLog,
+  });
   if (typeof ctx?.effect === "function") {
-    ctx.effect(() => () => liveMonitor.dispose());
+    ctx.effect(() => () => {
+      liveMonitor.dispose();
+      void siteServer.dispose();
+    });
   }
   registerFinderRevealDshGoNative(ctx, { liveMonitor, config });
 
@@ -3544,7 +3592,7 @@ export function apply(ctx, config = {}) {
   const directWs = safeCtxGet(ctx, "webServer");
   const directConn = safeCtxGet(ctx, "connection");
   if (directWs && directConn) {
-    routesMounted = mountFinderRoutes(ctx, directWs, directConn, liveMonitor, getWorkspaceRegistry, autoPinCtrl);
+    routesMounted = mountFinderRoutes(ctx, directWs, directConn, liveMonitor, getWorkspaceRegistry, autoPinCtrl, siteServer);
   }
   if (!routesMounted && typeof ctx?.inject === "function") {
     ctx.inject(["webServer", "connection"], (sub) => {
@@ -3559,6 +3607,7 @@ export function apply(ctx, config = {}) {
           liveMonitor,
           () => safeCtxGet(sub, "workspaceRegistry") || getWorkspaceRegistry(),
           autoPinCtrl,
+          siteServer,
         );
       }
     });
