@@ -3506,11 +3506,11 @@ test("createLocalSitePreviewServer 支持相对视频 Range 流、桥接注入�
     const m2 = JSON.parse(rMount2.body);
     assert.equal(m2.token, m1.token, "同一 HTML 重复挂载应复用 token 保持 localStorage 与缓存稳定");
 
-    // 3) 真实 HTTP 获取入口 HTML：带桥接脚本与 frame-ancestors，无 sandbox 头
+    // 3) 真实 HTTP 获取入口 HTML：带桥接脚本与安全头，无 sandbox 头
     const htmlResp = await fetch(m1.url);
     assert.equal(htmlResp.status, 200);
     assert.match(htmlResp.headers.get("content-type") || "", /text\/html/);
-    assert.match(htmlResp.headers.get("content-security-policy") || "", /frame-ancestors/);
+    assert.equal(htmlResp.headers.get("x-content-type-options"), "nosniff");
     assert.doesNotMatch(htmlResp.headers.get("content-security-policy") || "", /\bsandbox\b/);
     const htmlBody = await htmlResp.text();
     assert.match(htmlBody, /dfr-html-error/);

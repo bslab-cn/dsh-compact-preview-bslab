@@ -1639,8 +1639,10 @@ table[data-dfr-table="1"] code {
         const loc = window.location;
         const pageLocal = loc.protocol === "dsh-app:" || isLoopbackHostName(loc.hostname);
         if (!pageLocal) return false;
-        const apiParsed = new URL(getApiOrigin());
-        return isLoopbackHostName(apiParsed.hostname);
+        const apiOrigin = getApiOrigin();
+        if (!apiOrigin) return false;
+        const apiParsed = new URL(apiOrigin);
+        return apiParsed.protocol === "dsh-app:" || isLoopbackHostName(apiParsed.hostname);
       } catch {
         return false;
       }
@@ -1851,11 +1853,14 @@ table[data-dfr-table="1"] code {
       };
     }
 
-    function showPreviewModal(filePath) {
+    function showPreviewModal(filePath, { hash = "" } = {}) {
       const kind = previewKindOf(filePath);
       if (!kind) return;
       dismissMenu();
       dismissPreviewModal();
+      const safeHash = typeof hash === "string" && /^#[A-Za-z0-9._~:@!$&'()*+,;=%/-]+$/.test(hash) && !/^#L\d+(?:-L?\d+)?$/i.test(hash)
+        ? hash
+        : "";
 
       const overlay = document.createElement("div");
       overlay.id = MODAL_ID;
@@ -1920,7 +1925,7 @@ table[data-dfr-table="1"] code {
         let hotReloadOn = true;
         let watchEs = null;
         let modalDisposed = false;
-        let activeIframeUrl = `${viewUrl}&live=1`;
+        let activeIframeUrl = `${viewUrl}&live=1${safeHash}`;
         let subPreviewEl = null;
         let subPreviewCleanup = null;
 
@@ -2091,13 +2096,20 @@ table[data-dfr-table="1"] code {
           subPreviewEl = backdrop;
         };
 
+        const appendBust = (baseUrl) => {
+          const hashIdx = baseUrl.indexOf("#");
+          const withoutHash = hashIdx >= 0 ? baseUrl.slice(0, hashIdx) : baseUrl;
+          const tailHash = hashIdx >= 0 ? baseUrl.slice(hashIdx) : "";
+          const sepChar = withoutHash.includes("?") ? "&" : "?";
+          return `${withoutHash}${sepChar}_t=${Date.now()}${tailHash}`;
+        };
+
         const startWatch = () => {
           if (watchEs || typeof EventSource !== "function") return;
           watchEs = new EventSource(`${getApiOrigin()}/plugins/finder-reveal/watch?path=${encodeURIComponent(filePath)}`);
           watchEs.addEventListener("reload", () => {
             if (hotReloadOn && iframeEl) {
-              const sepChar = activeIframeUrl.includes("?") ? "&" : "?";
-              iframeEl.src = `${activeIframeUrl}${sepChar}_t=${Date.now()}`;
+              iframeEl.src = appendBust(activeIframeUrl);
               showToast("🔥 检测到文件变更，画布已热刷新");
             }
           });
@@ -2149,7 +2161,7 @@ table[data-dfr-table="1"] code {
                     siteOrigin !== apiOrigin &&
                     /^http:\/\/127\.0\.0\.1:\d+$/.test(siteOrigin);
                 } catch {}
-                activeIframeUrl = data.url;
+                activeIframeUrl = `${data.url}${safeHash}`;
                 iframeEl.setAttribute(
                   "sandbox",
                   isIsolatedSiteOrigin
@@ -5724,7 +5736,7 @@ table[data-dfr-table="1"] code {
           if (menu && !menu.contains(e.target)) dismissMenu();
         };
 
-        const resolveClickableFilePath = (target) => {
+        const resolveClickableFileTarget = (target) => {
           const el = target instanceof Element ? target : target?.parentElement;
           if (!el) return null;
           // Never hijack clicks inside our own overlays or dsh-agy-link owned media/cards.
@@ -5747,7 +5759,10 @@ table[data-dfr-table="1"] code {
           for (const raw of rawCandidates) {
             if (!raw) continue;
             const p = cleanCandidatePath(raw);
-            if (p && HAS_FILE_EXT_RE.test(p)) return p;
+            if (p && HAS_FILE_EXT_RE.test(p)) {
+              const hashMatch = /(#[^\s"'<>`]+)$/.exec(String(raw).trim());
+              return { path: p, hash: hashMatch ? hashMatch[1] : "" };
+            }
           }
           return null;
         };
@@ -5761,8 +5776,9 @@ table[data-dfr-table="1"] code {
             if (e.detail <= 1) openChatMarkdown(ctx, markdown);
             return;
           }
-          const filePath = resolveClickableFilePath(e.target);
-          if (!filePath) return;
+          const hit = resolveClickableFileTarget(e.target);
+          if (!hit) return;
+          const filePath = hit.path;
           const kind = previewKindOf(filePath);
           if (kind) {
             e.preventDefault();
@@ -5771,7 +5787,7 @@ table[data-dfr-table="1"] code {
             if (kind === "video" && typeof window !== "undefined" && typeof window.__dshVideoReviewOpen === "function") {
               window.__dshVideoReviewOpen(filePath);
             } else {
-              showPreviewModal(filePath);
+              showPreviewModal(filePath, { hash: hit.hash });
             }
             return;
           }

@@ -362,12 +362,6 @@ export function createLocalSitePreviewServer({
       "Referrer-Policy": "no-referrer",
       ETag: etag,
       "Cache-Control": "no-cache",
-      ...(isHtmlDoc
-        ? {
-            "Content-Security-Policy":
-              "frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* dsh-app:",
-          }
-        : {}),
     };
 
     if (wantsLiveBridge) {

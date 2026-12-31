@@ -643,8 +643,10 @@ export async function handleSiteMountRequest(req, res, { siteServer } = {}) {
   const rawPath = parsedUrl.searchParams.get("path") || "";
   const mounted = await siteServer.mountHtmlFile(rawPath);
   if (!mounted?.ok) {
+    writePluginLog("site-mount rejected", { status: mounted?.status || 400, error: mounted?.error || "" });
     return json(mounted?.status || 400, { ok: false, error: mounted?.error || "挂载预览站点失败" });
   }
+  writePluginLog("site-mount ok", { entryName: mounted.entryName, port: mounted.port });
   return json(200, {
     ok: true,
     url: mounted.url,
