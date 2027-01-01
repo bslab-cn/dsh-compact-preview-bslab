@@ -1,5 +1,10 @@
 # BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.5)
 
+[![npm version](https://img.shields.io/npm/v/dsh-compact-preview-bslab?style=flat-square&color=e5b869&label=npm)](https://www.npmjs.com/package/dsh-compact-preview-bslab)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-compact-preview-bslab?style=flat-square&color=34d399&label=downloads)](https://www.npmjs.com/package/dsh-compact-preview-bslab)
+[![GitHub stars](https://img.shields.io/github/stars/bslab-cn/dsh-compact-preview-bslab?style=flat-square&color=60a5fa)](https://github.com/bslab-cn/dsh-compact-preview-bslab)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](./LICENSE)
+
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
 > **v1.3.5 更新亮点**：右键与预览顶栏新增「发送到微信 / 系统分享 / 复制文件」；修复 `.xhtml` 实时桥接脚本 XML 解析报错，静态大文件预览升级为流式输出与 `ETag` `304` 缓存；文件监听改为 `fs.watch` 事件驱动，前端路由改为 History 即时同步并为输入框巡检增加自适应退避与后台休眠。
@@ -7,6 +12,15 @@
 > **DeepSeek Harness (DSH) & DSH Go 桌面效率与侧栏增强全家桶** — 侧栏项目置顶与 AI 完工自动置顶、实时施工进度直播、65% 智能自动压缩、热重载 HTML 纠错画布、零依赖 3D（STL/3MF）流形预览、Finder 访达与 ZIP 转发、宽表卡片与手机端原生联动。零核心侵入，官方升级不丢失。
 >
 > **All-in-one Workspace, Sidebar, Preview & Auto-Compact Power-Pack for DeepSeek Harness & DSH Go** — auto-pin finished/approval threads, live task progress, HTML live-reload error canvas, 3D STL/3MF preview, 65% auto `/compact`, Finder reveal & ZIP export.
+
+---
+
+## 效果演示
+
+| 65% 智能压缩 · 侧栏自动浮顶 · HTML 热重载纠错画布 | 零依赖 STL/3MF 流形体检 & 一键发微信分享 |
+| :---: | :---: |
+| <img src="https://raw.githubusercontent.com/bslab-cn/dsh-compact-preview-bslab/main/docs/assets/preview-workbench.png" alt="65% 智能压缩、侧栏自动浮顶与 HTML 热重载纠错画布工作台" width="440" /> | <img src="https://raw.githubusercontent.com/bslab-cn/dsh-compact-preview-bslab/main/docs/assets/mesh-3d-share.png" alt="零依赖 STL/3MF 流形体检与一键发微信分享" width="440" /> |
+| 65% 黄金甜点区自动压缩 · AI 完工/待审批自动置顶 · 16 类办公文档直开 | 开放边/非流形边自动体检 · 打印床适配 · 一键发微信 / 系统分享 / `⌘V` 直贴 |
 
 ---
 

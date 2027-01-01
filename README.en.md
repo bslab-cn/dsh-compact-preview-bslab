@@ -1,10 +1,24 @@
 # BSLab · DSH Compact, Preview & Sidebar Power-Pack (`dsh-compact-preview-bslab` v1.3.5)
 
+[![npm version](https://img.shields.io/npm/v/dsh-compact-preview-bslab?style=flat-square&color=e5b869&label=npm)](https://www.npmjs.com/package/dsh-compact-preview-bslab)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-compact-preview-bslab?style=flat-square&color=34d399&label=downloads)](https://www.npmjs.com/package/dsh-compact-preview-bslab)
+[![GitHub stars](https://img.shields.io/github/stars/bslab-cn/dsh-compact-preview-bslab?style=flat-square&color=60a5fa)](https://github.com/bslab-cn/dsh-compact-preview-bslab)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](./LICENSE)
+
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
 > **v1.3.5 Highlights**: Adds native macOS WeChat Share, System Share Picker, and Copy File (`⌘V`) actions; wraps `.xhtml` live error-bridge scripts in CDATA and upgrades static previews to streaming + `ETag` `304` caching; switches file watching to `fs.watch`, replaces URL polling with History route hooks, and adds adaptive watchdog backoff.
 >
 > **All-in-one Workspace, Sidebar, Preview & Auto-Compact Power-Pack for DeepSeek Harness (DSH) & DSH Go** — zero core patches, survives official upgrades.
+
+---
+
+## Visual Showcase
+
+| 65% Smart Compact · Auto-Pin Sidebar · HTML Live-Reload Canvas | Zero-Dep STL/3MF Manifold Check & One-Click WeChat Share |
+| :---: | :---: |
+| <img src="https://raw.githubusercontent.com/bslab-cn/dsh-compact-preview-bslab/main/docs/assets/preview-workbench.png" alt="65% smart auto-compact, sidebar auto-pin, and HTML live-reload error canvas workbench" width="440" /> | <img src="https://raw.githubusercontent.com/bslab-cn/dsh-compact-preview-bslab/main/docs/assets/mesh-3d-share.png" alt="Zero-dependency STL/3MF manifold inspection and one-click WeChat sharing" width="440" /> |
+| Auto-compact at 65% · float finished threads · 16 Office formats direct open | Watertight/manifold check · build-plate fit · Send to WeChat / AirDrop / `⌘V` |
 
 ---
 
